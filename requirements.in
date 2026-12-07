@@ -1,0 +1,16 @@
+# Direct production dependencies. Regenerate requirements.txt with uv pip compile.
+numpy==1.26.4
+opencv-contrib-python==4.11.0.86
+mediapipe==0.10.35
+pandas==2.2.2
+# Arrow 26's native wheel requires NumPy 2 despite incomplete dependency metadata.
+pyarrow==24.0.0
+streamlit==1.68.0
+streamlit-webrtc==0.74.2
+av==16.1.0
+supabase>=2.3.0,<3
+pillow==13.0.0
+certifi>=2026.10.19
+multidict>=7.1.0
+urllib3>=2.8.0
+dnspython>=2.9.2

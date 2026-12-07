@@ -58,7 +58,7 @@ class TestTDEE:
             assert calculate_tdee(bmr, level) == pytest.approx(bmr * mult)
 
     def test_invalid_activity_raises(self):
-        with pytest.raises(KeyError):
+        with pytest.raises(ValueError):
             calculate_tdee(1700, "invalid_level")
 
 
@@ -103,3 +103,38 @@ class TestMacros:
     def test_return_keys(self):
         macros = calculate_macros(2000, "maintain", 70)
         assert set(macros.keys()) == {"calories", "protein_g", "carbs_g", "fat_g"}
+
+
+@pytest.mark.parametrize("weight,height,age,sex", [
+    (30, 100, 120, "female"), (30, 100, 10, "female"),
+    (70, 170, 25, "other"), (70, 170, 25, "not specified"),
+    (float("nan"), 170, 25, "male"), (70, float("inf"), 25, "male"),
+    (70, 170, 25.5, "male"), (True, 170, 25, "male"),
+])
+def test_unsupported_profile_is_rejected(weight, height, age, sex):
+    with pytest.raises(ValueError):
+        calculate_bmr(weight, height, age, sex)
+
+
+@pytest.mark.parametrize("tdee,weight,goal", [
+    (196.8, 30, "lose_fat"), (856.8, 30, "lose_fat"),
+    (1900, 300, "lose_fat"), (10000, 70, "gain_muscle"),
+    (float("nan"), 70, "maintain"), (2500, 70, "unknown"),
+])
+def test_infeasible_plan_is_rejected_instead_of_negative_or_inconsistent_macros(tdee, weight, goal):
+    with pytest.raises(ValueError):
+        calculate_macros(tdee, goal, weight)
+
+
+@pytest.mark.parametrize("tdee", [1700, 2200, 3500, 5000])
+@pytest.mark.parametrize("weight", [30, 70, 100, 150, 300])
+@pytest.mark.parametrize("goal", list(GOAL_CALORIE_ADJUSTMENT))
+def test_every_supported_macro_plan_matches_its_energy_budget(tdee, weight, goal):
+    try:
+        macros = calculate_macros(tdee, goal, weight)
+    except ValueError:
+        # Some profiles cannot fit the configured ratios; they must be rejected.
+        return
+    assert all(value >= 0 for value in macros.values())
+    reconstructed = 4 * macros["protein_g"] + 4 * macros["carbs_g"] + 9 * macros["fat_g"]
+    assert reconstructed == pytest.approx(macros["calories"], abs=0.21)

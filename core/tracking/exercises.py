@@ -1,506 +1,316 @@
-# ================================================================
-#  exercises.py  –  Exercise tracking logic  v3 Pro
-# ================================================================
-#  Architecture
-#  ─────────────────────────────────────────────────────────────
-#  ExerciseTracker
-#    • Multi-joint validation (primary + posture chain)
-#    • Explicit UP/DOWN stage state machine
-#    • ROM min/max tracking with configurable thresholds
-#    • MediaPipe landmark visibility gate
-#    • Angle smoothing via AngleSmoother (from utils)
-#    • Velocity / jerk detection
-#    • Rep quality score (0-100) per rep
-#    • CSV feature export hook for ML training
-#    • Supports all 5 exercises via config.py
-# ================================================================
-
+"""Observable movement cycles, timestamp-based velocity, mandatory quality gates."""
+import math
 import time
 from collections import deque
 from typing import Any
+
 import numpy as np
+
 from core.utils.config import (
-    EXERCISE_CONFIG,
-    LANDMARK_VISIBILITY_THRESHOLD,
-    FEEDBACK_DEPTH_THRESHOLD,
-    SYMMETRY_WARN_TEXT,
-    VISIBILITY_WARN_TEXT,
-    LANDMARK_NAMES,
-    FORM_WEIGHT_SYMMETRY,
-    FORM_WEIGHT_ROM,
-    FORM_WEIGHT_POSTURE,
-    FORM_WEIGHT_CONTROL,
-    CLEAN_REP_SCORE_THRESHOLD,
-    MAX_VELOCITY_DEG_PER_FRAME,
+    EXERCISE_CONFIG, LANDMARK_VISIBILITY_THRESHOLD, LANDMARK_NAMES,
+    FEEDBACK_DEPTH_THRESHOLD, SYMMETRY_WARN_TEXT, VISIBILITY_WARN_TEXT,
+    FORM_WEIGHT_SYMMETRY, FORM_WEIGHT_ROM, FORM_WEIGHT_POSTURE,
+    FORM_WEIGHT_CONTROL, CLEAN_REP_SCORE_THRESHOLD,
+    MAX_ANGULAR_VELOCITY_DEG_PER_SECOND, TRACKING_GAP_SECONDS,
+    ANGLE_SMOOTH_TIME_SECONDS, MIN_ANGULAR_MOTION_DEG_PER_SECOND,
 )
-from core.utils.utils import AngleSmoother
 
 
 class ExerciseTracker:
-    """
-    Full-featured bilateral exercise tracker supporting all 5 exercises.
-
-    Parameters
-    ----------
-    exercise_key : one of "squats" | "pushups" | "curls" |
-                          "lunges" | "shoulder_press"
-    """
+    """Explicit timestamps use media seconds; live tracking uses a monotonic clock."""
 
     def __init__(self, exercise_key: str):
         if exercise_key not in EXERCISE_CONFIG:
-            raise ValueError(
-                f"Unknown exercise '{exercise_key}'. "
-                f"Valid: {list(EXERCISE_CONFIG.keys())}"
-            )
-
-        self.key = exercise_key
-        self.cfg: dict[str, Any] = EXERCISE_CONFIG[exercise_key]
-
-        # ── Counters ─────────────────────────────────────────
-        self.total_reps  : int   = 0
-        self.clean_reps  : int   = 0
-        self.bad_reps    : int   = 0
-        self.calories    : float = 0.0
-
-        # ── State machine ────────────────────────────────────
-        # stage: "up" = at start position, "down" = reached bottom
-        self.stage       : str   = "up"
-
-        # ── Smoothers (one per side, one per posture chain) ──
-        self._sm_left    = AngleSmoother()
-        self._sm_right   = AngleSmoother()
-        self._sm_post_l  = AngleSmoother()
-        self._sm_post_r  = AngleSmoother()
-
-        # ── Per-rep accumulators ─────────────────────────────
-        self._rep_min_angle   : float = 360.0   # smallest primary angle seen
-        self._rep_max_angle   : float = 0.0     # largest primary angle seen
-        self._sym_samples     : deque = deque(maxlen=300)
-        self._posture_samples : deque = deque(maxlen=300)
-        self._velocity_samples: deque = deque(maxlen=300)
-        self._prev_avg_angle  : float = 0.0
-        self._clock_mode      : str   = 'live'
-        self._rep_start_time  : float = time.time()
-        self._max_posture_delta: float = 0.0
-
-        # ── Session accumulators ─────────────────────────────
-        self._all_rep_scores  : list  = []
-        self._all_sym_scores  : list  = []
-        self._all_form_scores : list  = []
-        # Feature rows for ML dataset export
-        self._feature_rows    : list  = []
-
-        # ── Public frame-state ───────────────────────────────
-        self.percentage      : float = 0.0
-        self.left_angle      : float = 0.0
-        self.right_angle     : float = 0.0
-        self.avg_angle       : float = 0.0
-        self.posture_angle   : float = 0.0     # secondary validation angle
-        self.symmetry_score  : float = 100.0
-        self.form_score      : float = 100.0
-        self.rep_score       : float = 0.0     # score of most recent rep
-        self.velocity        : float = 0.0     # |angle change| this frame
-        self.feedback        : str   = ""
-        self.is_asymmetric   : bool  = False
-        self.bad_posture     : bool  = False
-        self.low_visibility  : bool  = False
+            raise ValueError(f"Unknown exercise '{exercise_key}'. Valid: {list(EXERCISE_CONFIG)}")
+        self.key, self.cfg = exercise_key, EXERCISE_CONFIG[exercise_key]
+        self.total_reps = self.clean_reps = self.bad_reps = 0
+        self.calories = 0.0
+        self.stage = "up"
+        self.percentage = self.left_angle = self.right_angle = self.avg_angle = 0.0
+        self.posture_angle = self.form_score = self.rep_score = self.velocity = 0.0
+        self.symmetry_score = 0.0
+        self.symmetry_available = False
+        self.feedback = ""
+        self.is_asymmetric = self.bad_posture = self.low_visibility = False
         self.missing_landmarks: list[str] = []
-        # Flash flag: set True for one frame after a rep completes
-        self.rep_just_finished: bool = False
+        self.rep_just_finished = False
+        self.last_rep_min_angle, self.last_rep_max_angle = 360.0, 0.0
+        self.last_rep_velocity_samples: list[float] = []
+        self.last_rep_rom_score = self.last_rep_control_score = 0.0
+        self.last_rep_was_clean = False
+        self.last_rep_duration = self.last_rep_travel_deg = self.last_rep_posture_delta = 0.0
+        self.last_rep_moving_duration = 0.0
+        self.last_rep_gates_passed = True
+        self.last_rep_failed_gates: list[str] = []
+        self.last_rep_time = float("-inf")
+        self._all_rep_scores: list[float] = []
+        self._all_sym_scores: list[float] = []
+        self._all_form_scores: list[float] = []
+        self._feature_rows: list[dict[str, Any]] = []
+        self._clock_mode = self._last_frame_time = self._prev_avg_angle = None
+        self._filtered: dict[str, float] = {}
+        self._visible_sides = (False, False)
+        self._tracked_sides = None
+        self._armed, self._rest_angle, self._active_side = False, None, None
+        self._reset_rep()
 
-        # ── Last rep stats ───────────────────────────────────
-        self.last_rep_min_angle      : float = 360.0
-        self.last_rep_max_angle      : float = 0.0
-        self.last_rep_velocity_samples: list  = []
-        self.last_rep_rom_score      : float = 0.0
-        self.last_rep_control_score  : float = 0.0
-        self.last_rep_was_clean      : bool  = False
-        self.last_rep_duration       : float = 0.0
-        self.last_rep_travel_deg     : float = 0.0
-        self.last_rep_posture_delta  : float = 0.0
-        self.last_rep_gates_passed   : bool  = True
-        self.last_rep_failed_gates   : list[str] = []
-        self.last_rep_time   : float = 0.0   # for inter-rep debounce
-        self._posture_baseline       : float | None = None
-
-    # ── Public properties ────────────────────────────────────
     @property
-    def reps(self) -> int:
-        """Alias for total_reps (backward-compatible)."""
+    def reps(self):
         return self.total_reps
 
     @property
-    def avg_symmetry(self) -> float:
-        return round(float(np.mean(self._all_sym_scores)), 1) \
-               if self._all_sym_scores else 100.0
+    def avg_symmetry(self):
+        return round(float(np.mean(self._all_sym_scores)), 1) if self._all_sym_scores else 0.0
 
     @property
-    def avg_form(self) -> float:
-        return round(float(np.mean(self._all_form_scores)), 1) \
-               if self._all_form_scores else 0.0
+    def avg_form(self):
+        return round(float(np.mean(self._all_form_scores)), 1) if self._all_form_scores else 0.0
 
     @property
-    def avg_rep_score(self) -> float:
-        return round(float(np.mean(self._all_rep_scores)), 1) \
-               if self._all_rep_scores else 0.0
+    def avg_rep_score(self):
+        return round(float(np.mean(self._all_rep_scores)), 1) if self._all_rep_scores else 0.0
 
-    # ── Main update (one call per camera frame) ───────────────
-    def update(
-        self,
-        detector,           # PoseDetector instance
-        img,                # current BGR frame (for drawing)
-        lm_list : list,     # landmark list from detector.find_position()
-        draw    : bool = True,
-        current_time: float | None = None,
-    ) -> None:
-        """
-        Process one frame.  Reads angles directly from the detector
-        so it can validate both primary and posture joint chains.
-        """
-        if current_time is None:
-            current_time = time.time()
-            if getattr(self, '_clock_mode', None) != 'live':
-                self._clock_mode = 'live'
-                self._rep_start_time = current_time
-                self.last_rep_time = current_time
-        else:
-            if getattr(self, '_clock_mode', None) != 'video':
-                self._clock_mode = 'video'
-                self._rep_start_time = current_time
-                self.last_rep_time = current_time
+    def _reset_rep(self):
+        self._rep_start_time = None
+        self._rep_min_angle, self._rep_max_angle = 360.0, 0.0
+        self._sym_samples, self._posture_samples, self._velocity_samples = (
+            deque(maxlen=300), deque(maxlen=300), deque(maxlen=300))
+        self._posture_baseline = None
+        self._posture_baselines = {}
+        self._max_posture_delta = self._peak_velocity = 0.0
+        self._moving_duration = 0.0
+        self._bad_posture_seen = False
 
+    def mark_missing(self, current_time=None):
+        """Discard incomplete motion; an unobserved transition cannot count a rep."""
+        self._reset_rep()
+        self._armed, self._rest_angle, self._active_side = False, None, None
+        self._filtered.clear()
+        self._last_frame_time = self._prev_avg_angle = None
+        self._tracked_sides = None
+        self.stage = "up"
         self.rep_just_finished = False
-        self.bad_posture = False
-        cfg = self.cfg
+        self.low_visibility = True
+        self.symmetry_available = self.is_asymmetric = False
+        self.feedback = VISIBILITY_WARN_TEXT
 
-        # ── 1. Visibility gate ────────────────────────────────
-        self.low_visibility = not self._check_visibility(detector)
-        if self.low_visibility:
-            if self.missing_landmarks:
-                unique = list(dict.fromkeys(self.missing_landmarks))
-                if len(unique) > 2:
-                    names = ", ".join(unique[:2]) + "..."
-                else:
-                    names = " & ".join(unique)
-                self.feedback = f"{names} not clearly visible"
-            else:
-                self.feedback = VISIBILITY_WARN_TEXT
-            return
-
-        # ── 2. Compute primary angles ──────────────────────────
-        # Use best-side: if one arm/leg is occluded (common in side-view
-        # recordings), fall back to the visible side alone.
-        lL, lR = cfg["landmarks_left"], cfg["landmarks_right"]
-        if max(*lL, *lR) >= len(lm_list):
-            self.feedback = "Move into frame"
-            return
-
-        raw_left  = detector.find_angle(img, lL[0], lL[1], lL[2], draw=draw)
-        raw_right = detector.find_angle(img, lR[0], lR[1], lR[2], draw=draw)
-
-        # Determine which sides produced a usable angle
-        lms = detector.results.pose_landmarks.landmark if detector.results.pose_landmarks else []
-        left_vis  = all(lms[i].visibility >= LANDMARK_VISIBILITY_THRESHOLD
-                        for i in lL if i < len(lms)) if lms else False
-        right_vis = all(lms[i].visibility >= LANDMARK_VISIBILITY_THRESHOLD
-                        for i in lR if i < len(lms)) if lms else False
-
-        if left_vis and right_vis:
-            # Both sides visible — standard bilateral tracking
-            self.left_angle  = self._sm_left.update(raw_left)
-            self.right_angle = self._sm_right.update(raw_right)
-        elif left_vis:
-            # Only left side visible (far arm occluded in side-view)
-            self.left_angle  = self._sm_left.update(raw_left)
-            self.right_angle = self._sm_right.update(raw_left)   # mirror
-        elif right_vis:
-            # Only right side visible
-            self.right_angle = self._sm_right.update(raw_right)
-            self.left_angle  = self._sm_left.update(raw_right)   # mirror
-        else:
-            # Neither side is fully visible — skip frame
-            self.feedback = VISIBILITY_WARN_TEXT
-            return
-
-        self.avg_angle = (self.left_angle + self.right_angle) / 2.0
-
-        # ── 3. Velocity ───────────────────────────────────────
-        self.velocity = abs(self.avg_angle - self._prev_avg_angle)
-        self._prev_avg_angle = self.avg_angle
-
-        # ── 4. Posture chain validation ───────────────────────
-        pL, pR = cfg["posture_chain_left"], cfg["posture_chain_right"]
-        post_ok = True
-        if max(*pL, *pR) < len(lm_list):
-            pl_raw = detector.find_angle(img, pL[0], pL[1], pL[2], draw=False)
-            pr_raw = detector.find_angle(img, pR[0], pR[1], pR[2], draw=False)
-            pl = self._sm_post_l.update(pl_raw)
-            pr = self._sm_post_r.update(pr_raw)
-            self.posture_angle = (pl + pr) / 2.0
-            
-            if self._posture_baseline is None:
-                self._posture_baseline = self.posture_angle
-            p_delta = abs(self.posture_angle - self._posture_baseline)
-            self._max_posture_delta = max(self._max_posture_delta, p_delta)
-
-            if self.key == "curls":
-                post_ok = p_delta <= cfg.get("posture_delta_threshold", 20.0)
-            else:
-                post_ok = (cfg["posture_min_angle"]
-                           <= self.posture_angle
-                           <= cfg["posture_max_angle"])
-        if not post_ok:
-            self.bad_posture = True
-
-        # ── 5. Symmetry ───────────────────────────────────────
-        diff = abs(self.left_angle - self.right_angle)
-        self.symmetry_score = float(np.clip(100.0 - diff * 2.0, 0, 100))
-        self.is_asymmetric  = diff > cfg["symmetry_threshold"]
-
-        # ── 6. Depth percentage (0=start, 100=full depth) ─────
-        a_min, a_max = cfg["angle_range"]
-        if cfg.get("depth_direction", "down") == "down":
-            self.percentage = float(np.clip(
-                np.interp(self.avg_angle, (a_min, a_max), (100, 0)),
-                0, 100,
-            ))
-        else:
-            self.percentage = float(np.clip(
-                np.interp(self.avg_angle, (a_min, a_max), (0, 100)),
-                0, 100,
-            ))
-        # Note: interp(a_min→100, a_max→0) so smaller angle = deeper
-
-        # ── 7. Accumulate per-rep stats ───────────────────────
-        self._rep_min_angle = min(self._rep_min_angle, self.avg_angle)
-        self._rep_max_angle = max(self._rep_max_angle, self.avg_angle)
-        self._sym_samples.append(self.symmetry_score)
-        self._posture_samples.append(100.0 if post_ok else 0.0)
-        if self.velocity <= MAX_VELOCITY_DEG_PER_FRAME:
-            self._velocity_samples.append(100.0)
-        else:
-            # Penalise proportionally to how far over the limit we are
-            over = self.velocity - MAX_VELOCITY_DEG_PER_FRAME
-            penalty = min(over * 2.0, 80.0)
-            self._velocity_samples.append(max(20.0, 100.0 - penalty))
-
-        # ── 8. Live form score ────────────────────────────────
-        sym_s = self.symmetry_score
-        post_s = 100.0 if post_ok else 30.0
-        vel_s = self._velocity_samples[-1]
-        rom_s = self.percentage  # live depth as proxy for ROM
-        self.form_score = float(np.clip(
-            FORM_WEIGHT_SYMMETRY * sym_s
-            + FORM_WEIGHT_ROM     * rom_s
-            + FORM_WEIGHT_POSTURE * post_s
-            + FORM_WEIGHT_CONTROL * vel_s,
-            0, 100,
-        ))
-
-        # ── 9. Coaching feedback ──────────────────────────────
-        if self.bad_posture:
-            self.feedback = cfg["feedback_posture"]
-        elif self.is_asymmetric:
-            self.feedback = SYMMETRY_WARN_TEXT
-        elif self.percentage < FEEDBACK_DEPTH_THRESHOLD:
-            self.feedback = cfg["feedback_low"]
-        else:
-            self.feedback = cfg["feedback_good"]
-
-        # ── 10. Stage machine → rep counting ─────────────────
-        # Hysteresis: require angle to cross DOWN threshold to start a rep,
-        # then cross UP threshold to complete it. The gap between thresholds
-        # prevents oscillation-induced false reps.
-        if self.avg_angle < cfg.get("stage_down_threshold", 90):
-            if self.stage == "up":
-                self.stage = "down"
-                self._rep_min_angle = self.avg_angle
-        elif self.avg_angle > cfg.get("stage_up_threshold", 160):
-            if self.stage == "down":
-                self.stage = "up"
-
-                # Debounce: minimum time between reps to avoid double-counting
-                # oscillation or jitter at the threshold.
-                # 0.3s is correct for recorded video; 0.8s was over-filtering.
-                if current_time - self.last_rep_time > 0.3:
-                    self.last_rep_time = current_time
-                    self._finish_rep(current_time)   # _finish_rep() handles total_reps += 1
-
-    # ── Private helpers ───────────────────────────────────────
-
-    def _check_visibility(self, detector) -> bool:
-        """
-        Return True when the pose meets the minimum visibility requirement.
-
-        Strategy: "best-side" — pass if AT LEAST ONE complete side has
-        all required landmarks above the visibility threshold.  This handles
-        the very common case where one arm/leg is occluded from a side-view
-        camera (e.g. far arm during push-ups, far leg during lunges).
-
-        Populates self.missing_landmarks with the best-effort missing names.
-        """
+    def _check_visibility(self, detector):
         self.missing_landmarks = []
-        if detector.results is None:
-            return False
-        if not detector.results.pose_landmarks:
-            return False
-
-        lms = detector.results.pose_landmarks.landmark
-        cfg = self.cfg
-        lL  = cfg["landmarks_left"]
-        lR  = cfg["landmarks_right"]
-
-        # Collect required landmarks split by side
-        # Left-side primaries: lL[0], lL[1], lL[2]
-        # Right-side primaries: lR[0], lR[1], lR[2]
-        def side_ok(indices: tuple) -> bool:
-            return all(
-                i < len(lms) and lms[i].visibility >= LANDMARK_VISIBILITY_THRESHOLD
-                for i in indices
-            )
-
-        left_ok  = side_ok(lL)
-        right_ok = side_ok(lR)
-
-        if left_ok or right_ok:
+        results = getattr(detector, "results", None)
+        pose = getattr(results, "pose_landmarks", None)
+        landmarks = getattr(pose, "landmark", []) if pose else []
+        missing, visible = [], []
+        for side in ("left", "right"):
+            required = set(self.cfg[f"landmarks_{side}"]) | set(self.cfg[f"posture_chain_{side}"])
+            absent = [i for i in required if i >= len(landmarks)
+                      or not math.isfinite(float(landmarks[i].visibility))
+                      or landmarks[i].visibility < LANDMARK_VISIBILITY_THRESHOLD]
+            missing.append(absent)
+            visible.append(not absent)
+        self._visible_sides = tuple(visible)
+        if any(visible):
             return True
-
-        # Neither side is visible — populate missing landmarks for the
-        # side that was closest (fewest missing landmarks).
-        left_missing  = [i for i in lL if i >= len(lms) or lms[i].visibility < LANDMARK_VISIBILITY_THRESHOLD]
-        right_missing = [i for i in lR if i >= len(lms) or lms[i].visibility < LANDMARK_VISIBILITY_THRESHOLD]
-        worst = left_missing if len(left_missing) <= len(right_missing) else right_missing
-        self.missing_landmarks = [LANDMARK_NAMES.get(i, str(i)) for i in worst]
+        self.missing_landmarks = [LANDMARK_NAMES.get(i, str(i)) for i in min(missing, key=len)]
         return False
 
-    def _compute_rom_score(self) -> float:
-        """
-        Score range-of-motion using the actual min/max angles
-        reached during this rep vs the configured ROM threshold.
-        """
-        rom_threshold = self.cfg.get("rom_min_angle", 90)
-        # Did the angle go below the ROM threshold? (smaller = deeper)
-        if self._rep_min_angle <= rom_threshold:
-            return 100.0
-        # Partial credit: how close did they get?
-        gap = self._rep_min_angle - rom_threshold
-        return float(np.clip(100.0 - gap * 2.0, 0, 100))
+    def _smooth(self, key, value, dt):
+        alpha = 1 - math.exp(-dt / ANGLE_SMOOTH_TIME_SECONDS) if dt > 0 else 1.0
+        result = self._filtered.get(key, value) + alpha * (value - self._filtered.get(key, value))
+        self._filtered[key] = result
+        return result
 
-    def _finish_rep(self, current_time: float | None = None) -> None:
-        """Called once per completed rep (stage down→up transition)."""
-        if current_time is None:
-            current_time = time.time()
-
-        rep_sym     = float(np.mean(self._sym_samples))   if self._sym_samples   else 100.0
-        rep_posture = float(np.mean(self._posture_samples)) if self._posture_samples else 100.0
-        rep_control = float(np.mean(self._velocity_samples)) if self._velocity_samples else 100.0
-        rep_rom     = self._compute_rom_score()
-
-        # Weighted base quality score
-        base_score = float(np.clip(
-            FORM_WEIGHT_SYMMETRY * rep_sym
-            + FORM_WEIGHT_ROM     * rep_rom
-            + FORM_WEIGHT_POSTURE * rep_posture
-            + FORM_WEIGHT_CONTROL * rep_control,
-            0, 100,
-        ))
-        rep_score = base_score
-
-        # ── Quality Gate Evaluations (Independent Layer) ───────────
-        rep_duration = current_time - self._rep_start_time
-        travel_deg = abs(self._rep_max_angle - self._rep_min_angle)
-
-        min_duration = self.cfg.get("min_duration_secs", 0.0)
-        min_travel   = self.cfg.get("min_rom_travel_deg", 0.0)
-        max_dev      = self.cfg.get("max_posture_deviation_deg", 360.0)
-
-        # Gate 1: Tempo / Velocity
-        gate_tempo_pass = rep_duration >= min_duration
-
-        # Gate 2: ROM Completion (with explicit per-exercise comparison direction)
-        rom_target = self.cfg.get("rom_min_angle", 90.0)
-        direction  = self.cfg.get("depth_direction", "down")
-        if direction == "up":
-            # Extension exercises (e.g. shoulder_press): lockout at peak extension angle >= target
-            rom_target_reached = self._rep_max_angle >= rom_target
+    def update(self, detector, img, lm_list, draw=True, current_time=None):
+        mode = "video" if current_time is not None else "live"
+        now = float(current_time) if current_time is not None else time.monotonic()
+        if not math.isfinite(now):
+            raise ValueError("Frame timestamp must be finite")
+        if self._clock_mode not in (None, mode):
+            self.mark_missing(now)
+        self._clock_mode = mode
+        previous_time = self._last_frame_time
+        dt = now - previous_time if previous_time is not None else 0.0
+        if previous_time is not None and dt <= 0:
+            return
+        if previous_time is not None and dt > TRACKING_GAP_SECONDS:
+            self.mark_missing(now)
+            previous_time, dt = None, 0.0
+        self.rep_just_finished = self.bad_posture = False
+        if not lm_list or not self._check_visibility(detector):
+            missing = self.missing_landmarks.copy()
+            self.mark_missing(now)
+            self.missing_landmarks = missing
+            if missing:
+                self.feedback = f"{' & '.join(missing[:2])} not clearly visible"
+            return
+        self.low_visibility = False
+        if self._tracked_sides not in (None, self._visible_sides):
+            # Different limbs/averages are not interchangeable evidence of one
+            # continuous rep. Reacquire a start pose after visibility changes.
+            self.mark_missing(now)
+            previous_time, dt = None, 0.0
+            self.low_visibility = False
+        self._tracked_sides = self._visible_sides
+        self._last_frame_time = now
+        left_ok, right_ok = self._visible_sides
+        angles, postures = {}, {}
+        for side, visible in (("left", left_ok), ("right", right_ok)):
+            if not visible:
+                continue
+            chain, posture_chain = self.cfg[f"landmarks_{side}"], self.cfg[f"posture_chain_{side}"]
+            if max(*chain, *posture_chain) >= len(lm_list):
+                self.mark_missing(now)
+                return
+            raw = float(detector.find_angle(img, *chain, draw=draw))
+            posture = float(detector.find_angle(img, *posture_chain, draw=False))
+            if not all(math.isfinite(v) and 0 <= v <= 180 for v in (raw, posture)):
+                self.mark_missing(now)
+                return
+            angles[side], postures[side] = self._smooth(side, raw, dt), posture
+        self.left_angle = angles.get("left", angles.get("right", 0.0))
+        self.right_angle = angles.get("right", angles.get("left", 0.0))
+        if self.key == "lunges":
+            side = self._active_side if self._active_side in angles else min(angles, key=angles.get)
+            self.avg_angle = angles[side]
         else:
-            # Flexion exercises (e.g. squats, pushups, curls, lunges): deep descent angle <= target
-            rom_target_reached = self._rep_min_angle <= rom_target
-        gate_rom_pass = rom_target_reached and (travel_deg >= min_travel)
+            self.avg_angle = float(np.mean(list(angles.values())))
+        previous_angle = self._prev_avg_angle
+        self.velocity = abs(self.avg_angle - previous_angle) / dt if previous_angle is not None and dt > 0 else 0.0
+        self._prev_avg_angle = self.avg_angle
+        self.posture_angle = float(np.mean(list(postures.values())))
+        for side, value in postures.items():
+            self._posture_baselines.setdefault(side, value)
+        p_delta = max(abs(value - self._posture_baselines[side]) for side, value in postures.items())
+        self._posture_baseline = float(np.mean(list(self._posture_baselines.values())))
+        post_ok = (p_delta <= self.cfg.get("posture_delta_threshold", 20.0) if self.key == "curls"
+                   else all(self.cfg["posture_min_angle"] <= value <= self.cfg["posture_max_angle"] for value in postures.values()))
+        self.bad_posture = not post_ok
+        self.symmetry_available = left_ok and right_ok and self.key != "lunges"
+        diff = abs(self.left_angle - self.right_angle)
+        self.symmetry_score = float(np.clip(100 - 2 * diff, 0, 100)) if self.symmetry_available else 0.0
+        self.is_asymmetric = self.symmetry_available and diff > self.cfg["symmetry_threshold"]
+        direction_up = self.cfg.get("depth_direction") == "up"
+        self.percentage = float(np.clip(np.interp(self.avg_angle, self.cfg["angle_range"],
+                                                  (0, 100) if direction_up else (100, 0)), 0, 100))
+        control = float(np.clip(100 - max(0, self.velocity - MAX_ANGULAR_VELOCITY_DEG_PER_SECOND) / 15, 20, 100))
+        sw = FORM_WEIGHT_SYMMETRY if self.symmetry_available else 0.0
+        self.form_score = (sw * self.symmetry_score + FORM_WEIGHT_ROM * self.percentage
+                           + FORM_WEIGHT_POSTURE * (100 if post_ok else 0)
+                           + FORM_WEIGHT_CONTROL * control) / (1 - FORM_WEIGHT_SYMMETRY + sw)
+        if self.bad_posture:
+            self.feedback = self.cfg["feedback_posture"]
+        elif self.is_asymmetric:
+            self.feedback = SYMMETRY_WARN_TEXT
+        else:
+            self.feedback = self.cfg["feedback_low"] if self.percentage < FEEDBACK_DEPTH_THRESHOLD else self.cfg["feedback_good"]
+        start_boundary = (self.avg_angle <= self.cfg["stage_down_threshold"] if direction_up
+                          else self.avg_angle >= self.cfg["stage_up_threshold"])
+        if self._rep_start_time is None:
+            if not self._armed:
+                if start_boundary:
+                    self._armed, self._rest_angle = True, self.avg_angle
+                return
+            travel = self.avg_angle - self._rest_angle if direction_up else self._rest_angle - self.avg_angle
+            if travel < 5:
+                self._rest_angle = min(self._rest_angle, self.avg_angle) if direction_up else max(self._rest_angle, self.avg_angle)
+                return
+            self._rep_start_time = previous_time if previous_time is not None else now
+            self._rep_min_angle = min(previous_angle if previous_angle is not None else self.avg_angle, self.avg_angle)
+            self._rep_max_angle = max(previous_angle if previous_angle is not None else self.avg_angle, self.avg_angle)
+            if self.key == "lunges":
+                self._active_side = min(angles, key=angles.get)
+        self._rep_min_angle = min(self._rep_min_angle, self.avg_angle)
+        self._rep_max_angle = max(self._rep_max_angle, self.avg_angle)
+        if self.symmetry_available:
+            self._sym_samples.append(self.symmetry_score)
+        self._posture_samples.append(100.0 if post_ok else 0.0)
+        self._velocity_samples.append(control)
+        self._bad_posture_seen |= not post_ok
+        self._max_posture_delta = max(self._max_posture_delta, p_delta)
+        self._peak_velocity = max(self._peak_velocity, self.velocity)
+        if self.velocity >= MIN_ANGULAR_MOTION_DEG_PER_SECOND:
+            self._moving_duration += dt
+        if self.avg_angle < self.cfg["stage_down_threshold"]:
+            self.stage = "down"
+        if self.avg_angle > self.cfg["stage_up_threshold"] and (direction_up or self.stage == "down"):
+            self.stage, self.last_rep_time = "up", now
+            self._finish_rep(now)
+            self._armed = not direction_up
+            self._rest_angle = self.avg_angle if self._armed else None
+            self._active_side = None
 
-        # Gate 3: Stability / Compensation
-        gate_stability_pass = self._max_posture_delta <= max_dev
+    def _compute_rom_score(self):
+        target = self.cfg.get("rom_min_angle", 90.0)
+        gap = target - self._rep_max_angle if self.cfg.get("depth_direction") == "up" else self._rep_min_angle - target
+        return float(np.clip(100 - max(0, gap) * 2, 0, 100))
 
-        failed_gates: list[str] = []
-        if not gate_tempo_pass:
-            failed_gates.append("tempo")
-        if not gate_rom_pass:
-            failed_gates.append("rom_completion")
-        if not gate_stability_pass:
-            failed_gates.append("stability")
-
-        if len(failed_gates) == 1:
-            rep_score = float(min(45.0, base_score * 0.50))
-        elif len(failed_gates) == 2:
-            rep_score = float(min(35.0, base_score * 0.35))
-        elif len(failed_gates) >= 3:
-            rep_score = float(min(25.0, base_score * 0.20))
-
-        self.rep_score = rep_score
-        # NOTE: total_reps is incremented here (only here — NOT in update())
+    def _finish_rep(self, current_time=None):
+        now = time.monotonic() if current_time is None else current_time
+        duration = max(0, now - self._rep_start_time) if self._rep_start_time is not None else 0.0
+        travel = abs(self._rep_max_angle - self._rep_min_angle)
+        rep_sym = float(np.mean(self._sym_samples)) if self._sym_samples else 0.0
+        rep_posture = float(np.mean(self._posture_samples)) if self._posture_samples else 0.0
+        rep_control = float(np.mean(self._velocity_samples)) if self._velocity_samples else 0.0
+        rep_rom = self._compute_rom_score()
+        sw = FORM_WEIGHT_SYMMETRY if self._sym_samples else 0.0
+        base = (sw * rep_sym + FORM_WEIGHT_ROM * rep_rom + FORM_WEIGHT_POSTURE * rep_posture
+                + FORM_WEIGHT_CONTROL * rep_control) / (1 - FORM_WEIGHT_SYMMETRY + sw)
+        failed = []
+        if self._moving_duration < self.cfg.get("min_duration_secs", 0) or self._peak_velocity > MAX_ANGULAR_VELOCITY_DEG_PER_SECOND:
+            failed.append("tempo")
+        if rep_rom < 100 or travel < self.cfg.get("min_rom_travel_deg", 0):
+            failed.append("rom_completion")
+        if self._max_posture_delta > self.cfg.get("max_posture_deviation_deg", 360):
+            failed.append("stability")
+        if self._bad_posture_seen or rep_posture < 100:
+            failed.append("posture")
+        score = float(base) if not failed else float(min(45, base * 0.5))
+        self.rep_score = score
         self.total_reps += 1
-        self.calories   += self.cfg["kcal_per_rep"]
-
-        if rep_score >= CLEAN_REP_SCORE_THRESHOLD:
-            self.clean_reps += 1
-        else:
-            self.bad_reps += 1
-
-        self.last_rep_min_angle = self._rep_min_angle
-        self.last_rep_max_angle = self._rep_max_angle
+        self.calories += self.cfg["kcal_per_rep"]
+        self.last_rep_was_clean = not failed and score >= CLEAN_REP_SCORE_THRESHOLD
+        self.clean_reps += int(self.last_rep_was_clean)
+        self.bad_reps += int(not self.last_rep_was_clean)
+        self.last_rep_min_angle, self.last_rep_max_angle = self._rep_min_angle, self._rep_max_angle
         self.last_rep_velocity_samples = list(self._velocity_samples)
-        self.last_rep_rom_score = rep_rom
-        self.last_rep_control_score = rep_control
-        self.last_rep_was_clean = rep_score >= CLEAN_REP_SCORE_THRESHOLD
-        self.last_rep_duration = rep_duration
-        self.last_rep_travel_deg = travel_deg
+        self.last_rep_rom_score, self.last_rep_control_score = rep_rom, rep_control
+        self.last_rep_duration, self.last_rep_travel_deg = duration, travel
+        self.last_rep_moving_duration = self._moving_duration
         self.last_rep_posture_delta = self._max_posture_delta
-        self.last_rep_gates_passed = len(failed_gates) == 0
-        self.last_rep_failed_gates = failed_gates
-
-        self._all_rep_scores.append(rep_score)
-        self._all_sym_scores.append(rep_sym)
-        self._all_form_scores.append(rep_score)   # form = rep_score here
-
-        # Save features for ML dataset
-        self._feature_rows.append({
-            "exercise"       : self.key,
-            "symmetry"       : round(rep_sym, 2),
-            "range_of_motion": round(rep_rom, 2),
-            "posture"        : round(rep_posture, 2),
-            "control"        : round(rep_control, 2),
-            "rep_score"      : round(rep_score, 2),
-            "rep_label"      : "good_rep" if rep_score >= CLEAN_REP_SCORE_THRESHOLD
-                               else "bad_rep",
-        })
-
-        # Signal the UI to flash the rep score
+        self.last_rep_failed_gates, self.last_rep_gates_passed = failed, not failed
+        self._all_rep_scores.append(score)
+        if self._sym_samples:
+            self._all_sym_scores.append(rep_sym)
+        self._all_form_scores.append(score)
+        self._feature_rows.append({"exercise": self.key,
+                                   "symmetry": round(rep_sym, 2) if self._sym_samples else None,
+                                   "range_of_motion": round(rep_rom, 2), "posture": round(rep_posture, 2),
+                                   "control": round(rep_control, 2), "rep_score": round(score, 2),
+                                   "rep_label": "good_rep" if self.last_rep_was_clean else "bad_rep",
+                                   "duration_secs": round(duration, 4),
+                                   "moving_duration_secs": round(self._moving_duration, 4),
+                                   "travel_deg": round(travel, 2),
+                                   "failed_gates": failed.copy()})
         self.rep_just_finished = True
+        self._reset_rep()
 
-        # Reset per-rep accumulators
-        self._rep_min_angle    = 360.0
-        self._rep_max_angle    = 0.0
-        self._sym_samples      = deque(maxlen=300)
-        self._posture_samples  = deque(maxlen=300)
-        self._velocity_samples = deque(maxlen=300)
-        self._posture_baseline = None
-        self._max_posture_delta = 0.0
-        self._rep_start_time   = current_time
+    def apply_final_score(self, score):
+        """Keep final score, counts and exported label in agreement after ML blending."""
+        if not self._feature_rows:
+            return float(np.clip(score, 0, 100))
+        score = float(np.clip(score, 0, 100))
+        if not self.last_rep_gates_passed:
+            score = min(45.0, score)
+        clean = self.last_rep_gates_passed and score >= CLEAN_REP_SCORE_THRESHOLD
+        self.clean_reps += int(clean) - int(self.last_rep_was_clean)
+        self.bad_reps += int(not clean) - int(not self.last_rep_was_clean)
+        self.last_rep_was_clean, self.rep_score = clean, score
+        self._all_rep_scores[-1] = self._all_form_scores[-1] = score
+        self._feature_rows[-1].update(rep_score=round(score, 2), rep_label="good_rep" if clean else "bad_rep")
+        return score
 
-    def get_feature_rows(self) -> list:
-        """Return collected feature rows for CSV export."""
-        return self._feature_rows.copy()
+    def get_feature_rows(self):
+        from copy import deepcopy
+        return deepcopy(self._feature_rows)
 
-    def reset(self) -> None:
-        """Full reset – used when switching exercise."""
-        self.__init__(self.key)  # type: ignore[misc]
+    def reset(self):
+        self.__init__(self.key)

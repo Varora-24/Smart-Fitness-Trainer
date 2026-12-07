@@ -1,19 +1,19 @@
+[build-system]
+requires = ["setuptools>=84.1.0"]
+build-backend = "setuptools.build_meta"
+
 [tool.pytest.ini_options]
-# Without this, pytest collects test files from tests/ but has no way
-# to know the repo root (where exercises.py, voice_coach.py, etc. live)
-# should be on sys.path. Every test module fails at its top-level
-# `from exercises import ExerciseTracker`-style import before any test
-# runs, which pytest reports as a fatal collection error (exit code 2).
 pythonpath = ["."]
 testpaths = ["tests"]
+markers = ["integration: requires a local Supabase instance"]
 
 [tool.ruff]
 line-length = 100
-exclude = ["venv", "venv1", "venv2", "venv3", ".venv", "test_venv", "scratch"]
+exclude = ["venv*", ".venv*", "test_venv", "scratch"]
 
 [tool.mypy]
 ignore_missing_imports = true
-exclude = ["(?x)(^pages/|^venv/|^venv1/|^venv2/|^venv3/|^\\.venv/|^test_venv/|^scratch/)"]
+exclude = ["(^|/)(venv[^/]*|\\.venv[^/]*|scratch|tests)/"]
 
 [tool.bandit]
-exclude_dirs = ["tests", ".git", ".venv", "venv", "venv1", "venv2", "venv3", "SmartTrainer", "test_venv", "scratch"]
+exclude_dirs = ["tests", ".git", ".venv", "venv", "venv311", "scratch"]

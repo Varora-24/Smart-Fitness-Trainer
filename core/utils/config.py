@@ -16,7 +16,7 @@ CLASSIFIER_SWITCH_MARGIN = 1.3  # Winning score must exceed current by this mult
 # ── MediaPipe ────────────────────────────────────────────────────
 DETECTION_CONFIDENCE    = 0.7
 TRACKING_CONFIDENCE     = 0.85
-MODEL_COMPLEXITY        = 1          # 0=lite  1=full  2=heavy
+MODEL_COMPLEXITY        = 0          # bundled model: 0=lite; full/heavy require matching task files
 
 # ── Landmark visibility gate ─────────────────────────────────────
 # If a required landmark's visibility score is below this value
@@ -27,9 +27,11 @@ LANDMARK_VISIBILITY_THRESHOLD = 0.5
 ANGLE_SMOOTH_FRAMES = 5              # moving-average window
 
 # ── Movement velocity (anti-jerk) ────────────────────────────────
-# Maximum acceptable angle change per frame (degrees).
-# Changes above this reduce the control score.
-MAX_VELOCITY_DEG_PER_FRAME = 15.0
+# Angular speed and filtering are measured in time rather than frame count.
+MAX_ANGULAR_VELOCITY_DEG_PER_SECOND = 450.0
+MIN_ANGULAR_MOTION_DEG_PER_SECOND = 5.0
+ANGLE_SMOOTH_TIME_SECONDS = 0.05
+TRACKING_GAP_SECONDS = 0.5
 
 # ── Form-score weights (must sum to 1.0) ─────────────────────────
 FORM_WEIGHT_SYMMETRY  = 0.35
@@ -183,7 +185,7 @@ EXERCISE_CONFIG = {
         "posture_chain_left"  : (11, 23, 27),
         "posture_chain_right" : (12, 24, 28),
         "posture_min_angle"   : 155,   # below → hips sagging
-        "posture_max_angle"   : 200,   # above → hips piking up
+        "posture_max_angle"   : 180,
 
         "symmetry_threshold"  : 20,
         "clean_depth"         : 70,
@@ -304,16 +306,15 @@ EXERCISE_CONFIG = {
         "landmarks_right"     : (12, 14, 16),
         "angle_range"         : (80, 170),
         "stage_down_threshold": 100,   # elbow clearly bent at starting position
-        # Diagnostic: only 16 frames hit 155°. Lowered to 145° to catch the
-        # full extension that our angle smoother rounds down slightly.
-        "stage_up_threshold"  : 145,   # arm clearly pressed overhead
-        "rom_min_angle"       : 105,
+        # Extension must reach the ROM target before the rep is scored.
+        "stage_up_threshold"  : 160,   # count only once meaningful overhead extension is observed
+        "rom_min_angle"       : 160,
 
         # Posture: torso alignment – no leaning back (hip→shoulder→elbow)
         "posture_chain_left"  : (23, 11, 13),
         "posture_chain_right" : (24, 12, 14),
         "posture_min_angle"   : 60,
-        "posture_max_angle"   : 185,   # corrected for overhead extension range
+        "posture_max_angle"   : 180,
 
         "symmetry_threshold"  : 20,
         "clean_depth"         : 65,

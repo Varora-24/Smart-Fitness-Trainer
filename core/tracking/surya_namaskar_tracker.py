@@ -15,7 +15,10 @@ from typing import Any
 import cv2
 import numpy as np
 
-from core.utils.config import COLOR_GREEN, COLOR_ORANGE, COLOR_WHITE
+from core.utils.config import (
+    COLOR_GREEN, COLOR_ORANGE, COLOR_WHITE,
+    LANDMARK_VISIBILITY_THRESHOLD, TRACKING_GAP_SECONDS,
+)
 
 SURYA_NAMASKAR_STEPS: list[dict[str, Any]] = [
     {
@@ -192,10 +195,12 @@ SURYA_NAMASKAR_STEPS: list[dict[str, Any]] = [
 def _compute_angle(lm_list: list, p1: int, p2: int, p3: int) -> float:
     max_idx = max(p1, p2, p3)
     if not lm_list or max_idx >= len(lm_list):
-        return 0.0
+        return float("nan")
     x1, y1 = lm_list[p1][1], lm_list[p1][2]
     x2, y2 = lm_list[p2][1], lm_list[p2][2]
     x3, y3 = lm_list[p3][1], lm_list[p3][2]
+    if (x1 == x2 and y1 == y2) or (x2 == x3 and y2 == y3):
+        return float("nan")
     angle = math.degrees(math.atan2(y3 - y2, x3 - x2) - math.atan2(y1 - y2, x1 - x2))
     if angle < 0:
         angle += 360
@@ -203,7 +208,7 @@ def _compute_angle(lm_list: list, p1: int, p2: int, p3: int) -> float:
 
 
 def _check_in_range(angle: float, lo: float, hi: float) -> tuple[bool, float]:
-    if angle == 0.0:
+    if not math.isfinite(angle):
         return False, 0.0
     in_range = lo <= angle <= hi
     centre = (lo + hi) / 2.0
@@ -231,6 +236,7 @@ class SuryaNamaskarTracker:
         self.step_idx: int = 0
         self.sequence_completed: bool = False
         self.total_completed_rounds: int = 0
+        self._last_update_time: float | None = None
         self.reset_step_state()
 
     def reset_step_state(self) -> None:
@@ -247,6 +253,7 @@ class SuryaNamaskarTracker:
     def reset_sequence(self) -> None:
         self.step_idx = 0
         self.sequence_completed = False
+        self._last_update_time = None
         self.reset_step_state()
 
     def update(
@@ -255,6 +262,7 @@ class SuryaNamaskarTracker:
         img: np.ndarray,
         lm_list: list,
         draw: bool = True,
+        current_time: float | None = None,
     ) -> None:
         if self.sequence_completed:
             return
@@ -262,11 +270,25 @@ class SuryaNamaskarTracker:
         cfg = self.current_step_config
         mode = cfg["mode"]
         target_duration = cfg["duration"]
-        now = time.time()
+        now = time.monotonic() if current_time is None else float(current_time)
+        if not math.isfinite(now):
+            raise ValueError("Frame timestamp must be finite")
+        if self._last_update_time is not None:
+            if now <= self._last_update_time:
+                return
+            if now - self._last_update_time > TRACKING_GAP_SECONDS:
+                self.reset_step_state()
+        self._last_update_time = now
 
         if mode == "strict":
             checks = cfg.get("landmark_checks", [])
-            if not lm_list or len(lm_list) < 29 or not checks:
+            pose = getattr(getattr(detector, "results", None), "pose_landmarks", None)
+            landmarks = getattr(pose, "landmark", []) if pose else []
+            required = {i for chk in checks for i in chk["chain"]}
+            visible = all(i < len(landmarks) and math.isfinite(float(landmarks[i].visibility))
+                          and landmarks[i].visibility >= LANDMARK_VISIBILITY_THRESHOLD
+                          for i in required)
+            if not lm_list or len(lm_list) < 29 or not checks or not visible:
                 self.alignment_score = 0.0
                 self.is_holding_correctly = False
                 self._hold_start = None
@@ -301,8 +323,9 @@ class SuryaNamaskarTracker:
 
         else:
             # Fallback mode (timed interval for front-facing occluded postures)
-            self.alignment_score = 100.0
-            self.is_holding_correctly = True
+            # A timed instruction is not a measured form assessment.
+            self.alignment_score = 0.0
+            self.is_holding_correctly = False
             self.active_feedback = f"Guided Timed Step ({cfg['name']})"
             if self._hold_start is None:
                 self._hold_start = now

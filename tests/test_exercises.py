@@ -1,158 +1,111 @@
-# ================================================================
-#  tests/test_exercises.py  –  Unit tests for exercise tracking
-# ================================================================
+import pytest
 
-from unittest.mock import MagicMock
-import time
 from core.tracking.exercises import ExerciseTracker
+from tests.tracking_helpers import Detector, cycle, sample
 
-class MockPoseDetector:
-    def __init__(self, visible=True):
-        self.results = MagicMock()
-        if visible:
-            self.results.pose_landmarks = MagicMock()
-            landmark_mocks = []
-            for _ in range(33):
-                lm = MagicMock()
-                lm.visibility = 1.0
-                landmark_mocks.append(lm)
-            self.results.pose_landmarks.landmark = landmark_mocks
-        else:
-            self.results.pose_landmarks = None
 
-    def find_angle(self, img, p1, p2, p3, draw=True):
-        return 120.0
+@pytest.mark.parametrize("exercise,start,target,posture", [
+    ("squats", 170, 90, 140), ("pushups", 170, 75, 175),
+    ("curls", 170, 60, 10), ("lunges", 170, 90, 140),
+    ("shoulder_press", 90, 170, 150),
+])
+def test_full_observed_cycle_counts_once(exercise, start, target, posture):
+    tracker = ExerciseTracker(exercise)
+    cycle(tracker, Detector(exercise, posture), start=start, target=target)
+    assert tracker.total_reps == 1
+    assert tracker.clean_reps == 1, tracker.last_rep_failed_gates
+    assert tracker.bad_reps == 0
+    assert tracker.last_rep_rom_score == 100
+    assert tracker.last_rep_duration >= tracker.cfg["min_duration_secs"]
 
-    def find_position(self, img, draw=False):
-        return [[i, 50, 100] for i in range(33)]
 
-# ── Test 1.1: Reset bad_posture each frame ──────────────────────
-def test_bad_posture_reset():
-    tracker = ExerciseTracker("squats")
-    detector = MockPoseDetector()
-    img = MagicMock()
-    lm_list = detector.find_position(img)
-    
-    # 1. Set bad_posture manually to True
-    tracker.bad_posture = True
-    
-    # 2. Call update with valid posture
-    tracker.update(detector, img, lm_list, draw=False)
-    
-    # bad_posture should have reset to False
-    assert tracker.bad_posture is False
+def test_bad_posture_cannot_be_clean_even_when_constant():
+    tracker = ExerciseTracker("pushups")
+    cycle(tracker, Detector("pushups", 130))
+    assert tracker.total_reps == tracker.bad_reps == 1
+    assert tracker.clean_reps == 0
+    assert "posture" in tracker.last_rep_failed_gates
+    assert tracker.rep_score <= 45
+    assert tracker.apply_final_score(100) <= 45
+    assert tracker.get_feature_rows()[-1]["rep_label"] == "bad_rep"
 
-# ── Test 1.2: Save last_rep_rom_score etc. ────────────────────
-def test_last_rep_attributes_saved():
-    tracker = ExerciseTracker("squats")
-    tracker._sym_samples = [100.0]
-    tracker._posture_samples = [100.0]
-    tracker._velocity_samples = [100.0]
-    tracker._rep_min_angle = 90.0
-    tracker._rep_max_angle = 170.0
-    tracker._rep_start_time = time.time() - 2.0
-    
-    tracker._finish_rep()
-    
-    assert tracker.last_rep_rom_score == 100.0
-    assert tracker.last_rep_control_score == 100.0
-    assert tracker.last_rep_was_clean is True
-    assert tracker.last_rep_min_angle == 90.0
-    assert tracker._rep_min_angle == 360.0
 
-# ── Test 1.7: Inverted percentage for shoulder_press ────────────
-def test_depth_direction_percentage():
-    # 1. Down direction (squats: angle range 90-170, bottom = small angle = 100% depth)
-    tracker_squats = ExerciseTracker("squats")
-    detector_squats = MockPoseDetector()
-    # Mock find_angle for squats to return 90.0 (fully down)
-    detector_squats.find_angle = MagicMock(return_value=90.0)  # type: ignore  # type: ignore  # type: ignore
-    lm_list = [[i, 0, 0] for i in range(33)]
-    
-    tracker_squats.update(detector_squats, MagicMock(), lm_list, draw=False)
-    assert tracker_squats.percentage >= 95.0
-    
-    # 2. Up direction (shoulder_press: angle range 80-170, top = large angle = 100% extension)
-    tracker_sp = ExerciseTracker("shoulder_press")
-    detector_sp = MockPoseDetector()
-    detector_sp.find_angle = MagicMock(return_value=170.0)  # type: ignore
-    
-    tracker_sp.update(detector_sp, MagicMock(), lm_list, draw=False)
-    assert tracker_sp.percentage >= 95.0
-
-# ── Test 2.3: Relative posture baseline for curls ────────────────
-def test_curl_posture_baseline_delta():
+def test_feature_rows_are_independent_and_final_labels_agree():
     tracker = ExerciseTracker("curls")
-    detector = MockPoseDetector()
-    lm_list = [[i, 0, 0] for i in range(33)]
-    
-    # Frame 1: Set baseline to 15.0
-    detector.find_angle = MagicMock(side_effect=[120.0, 120.0, 15.0, 15.0])  # type: ignore  # type: ignore
-    tracker.update(detector, MagicMock(), lm_list, draw=False)
-    assert tracker._posture_baseline == 15.0
-    assert tracker.bad_posture is False
-    
-    # Frame 2: Subsequent frame within delta (smoothed value: (15 + 25)/2 = 20, delta = 5 <= 20)
-    detector.find_angle = MagicMock(side_effect=[120.0, 120.0, 25.0, 25.0])  # type: ignore  # type: ignore
-    tracker.update(detector, MagicMock(), lm_list, draw=False)
-    assert tracker.bad_posture is False
-    
-    # Frame 3: Exceeding delta (smoothed value: (15 + 25 + 100)/3 = 46.67, delta = 31.67 > 20)
-    detector.find_angle = MagicMock(side_effect=[120.0, 120.0, 100.0, 100.0])  # type: ignore  # type: ignore
-    tracker.update(detector, MagicMock(), lm_list, draw=False)
-    assert tracker.bad_posture is True
+    cycle(tracker, Detector("curls", 10), target=60)
+    rows = tracker.get_feature_rows()
+    rows[-1]["rep_score"] = -10
+    assert tracker.get_feature_rows()[-1]["rep_score"] > 0
+    assert tracker.apply_final_score(45) == 45
+    assert tracker.clean_reps == 0 and tracker.bad_reps == 1
+    assert tracker.avg_rep_score == 45
+    assert tracker.get_feature_rows()[-1]["rep_label"] == "bad_rep"
 
-# ── Test: NO double-count (regression for the bug where update() AND ────────
-# ── _finish_rep() both incremented total_reps, doubling every count) ─────────
-def test_no_double_count():
-    """
-    _finish_rep() is the single authoritative place for total_reps += 1.
-    Calling _finish_rep() directly must increment total_reps exactly once.
-    Previously, update() also did total_reps += 1, then called _finish_rep()
-    which did it again, causing every rep to display as 2.
-    """
-    tracker = ExerciseTracker("curls")
-    tracker._sym_samples = [100.0]
-    tracker._posture_samples = [100.0]
-    tracker._velocity_samples = [100.0]
-    tracker._rep_min_angle = 70.0
 
+def test_lunge_tracks_front_knee_without_symmetry_penalty():
+    tracker = ExerciseTracker("lunges")
+    cycle(tracker, Detector("lunges", 140), target=90, right_fixed=170)
+    assert tracker.total_reps == tracker.clean_reps == 1
+    assert tracker.last_rep_min_angle < 100
+    assert not tracker.symmetry_available
+    assert not tracker.is_asymmetric
+
+
+def test_occluded_posture_joints_block_quality_evaluation():
+    tracker, detector = ExerciseTracker("curls"), Detector("curls", 10)
+    for index in (23, 24):
+        detector.results.pose_landmarks.landmark[index].visibility = 0
+    sample(tracker, detector, 0, 170)
+    assert tracker.low_visibility
+    assert not tracker._check_visibility(detector)
+
+
+def test_single_visible_side_has_no_measured_symmetry():
+    tracker, detector = ExerciseTracker("curls"), Detector("curls", 10)
+    detector.results.pose_landmarks.landmark[14].visibility = 0
+    cycle(tracker, detector, target=60)
+    assert tracker.total_reps == tracker.clean_reps == 1
+    assert not tracker.symmetry_available
+    assert not tracker.is_asymmetric
+    assert tracker.get_feature_rows()[-1]["symmetry"] is None
+
+
+def test_missing_motion_cannot_complete_rep_on_return():
+    tracker, detector = ExerciseTracker("curls"), Detector("curls", 10)
+    for index, angle in enumerate([170] * 5 + [60] * 5):
+        sample(tracker, detector, index / 20, angle)
+    tracker.mark_missing(0.5)
+    sample(tracker, detector, 0.6, 170)
     assert tracker.total_reps == 0
-    tracker._finish_rep()
-    # Must be exactly 1, not 2
-    assert tracker.total_reps == 1, (
-        f"Expected 1 rep after one _finish_rep() call, got {tracker.total_reps}. "
-        "Double-count bug reintroduced!"
-    )
 
-# ── Test: Bad rep still counted in total_reps ────────────────────────────────
-def test_bad_rep_counted_in_total():
-    """
-    A rep with a low quality score must still increment total_reps and bad_reps,
-    but NOT increment clean_reps. Reps must never be silently dropped.
-    """
-    tracker = ExerciseTracker("squats")
-    # Simulate a very bad rep: poor symmetry, no ROM reached
-    tracker._sym_samples = [20.0]      # asymmetric
-    tracker._posture_samples = [0.0]   # bad posture
-    tracker._velocity_samples = [20.0] # jerky
-    tracker._rep_min_angle = 160.0     # never went deep enough
 
-    tracker._finish_rep()
+def test_long_frame_gap_invalidates_motion():
+    tracker, detector = ExerciseTracker("curls"), Detector("curls", 10)
+    sample(tracker, detector, 0, 170)
+    sample(tracker, detector, 0.1, 60)
+    sample(tracker, detector, 2, 170)
+    assert tracker.total_reps == 0
 
-    assert tracker.total_reps == 1, "Bad rep must still count toward total_reps"
-    assert tracker.bad_reps == 1, "Low-quality rep must be classified as bad_rep"
-    assert tracker.clean_reps == 0, "Low-quality rep must not count as clean_rep"
 
-# ── Test: All 5 exercises initialise and run without crashing ────────────────
-def test_all_exercises_single_frame():
-    """Smoke test: every exercise must handle a single frame without exception."""
-    lm_list = [[i, 50, 100] for i in range(33)]
-    for exercise_key in ["squats", "pushups", "curls", "lunges", "shoulder_press"]:
-        tracker = ExerciseTracker(exercise_key)
-        detector = MockPoseDetector()
-        detector.find_angle = MagicMock(return_value=120.0)  # type: ignore  # type: ignore
-        # Must not raise
-        tracker.update(detector, MagicMock(), lm_list, draw=False)
-        assert tracker.total_reps == 0, f"{exercise_key}: no rep should fire at 120° initial frame"
+def test_unknown_exercise_is_rejected():
+    with pytest.raises(ValueError):
+        ExerciseTracker("invalid")
 
+
+def test_different_visible_limbs_cannot_bridge_one_rep():
+    tracker, detector = ExerciseTracker("curls"), Detector("curls", 10)
+    for index, angle in enumerate([170] * 5 + [60] * 20):
+        sample(tracker, detector, index / 30, angle)
+    # The far arm is straight; losing the curled arm must not manufacture a return.
+    detector.results.pose_landmarks.landmark[13].visibility = 0
+    for index in range(25, 45):
+        sample(tracker, detector, index / 30, 60, 170)
+    assert tracker.total_reps == 0
+
+
+def test_feature_gate_history_is_independent_of_export_mutations():
+    tracker = ExerciseTracker("pushups")
+    cycle(tracker, Detector("pushups", 130))
+    rows = tracker.get_feature_rows()
+    rows[-1]["failed_gates"].clear()
+    assert "posture" in tracker.get_feature_rows()[-1]["failed_gates"]

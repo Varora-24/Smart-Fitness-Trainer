@@ -1,189 +1,95 @@
+"""Authenticated workout history and personal-data controls."""
 import os
 import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-# ================================================================
-#  pages/2_📊_History.py  –  Streamlit workout analytics dashboard
-# ================================================================
-
-import streamlit as st
-import pandas as pd
-import os
 import json
+import pandas as pd
+import streamlit as st
 import core.data.db as db
-from core.utils.auth import require_login
+from core.utils.auth import require_login, _clear_session
 
-# ── Page Configuration ──────────────────────────────────────────
-st.set_page_config(
-    page_title="AI Smart Fitness Trainer Dashboard",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
-
+st.set_page_config(page_title="Workout History", layout="wide")
 require_login()
+user_id = st.session_state["user_id"]
+st.title("Workout History")
+st.caption("Saved workouts for your account. Complete and save a session to include it here.")
+if st.session_state.pop("data_deleted_notice", False):
+    st.success("Your saved profile and workout history were deleted.")
 
-from core.utils.icons import ui_alert, get_icon_html  # noqa: E402
+try:
+    sessions = db.get_history(user_id=user_id, limit=200)
+except db.PersistenceError as exc:
+    st.error(str(exc))
+    sessions = []
 
-# Custom CSS for premium aesthetics
-st.markdown("""
-    <style>
-    .main {
-        background-color: #0f111a;
-        color: #ffffff;
-    }
-    .metric-card {
-        background-color: #1a1c24;
-        border-radius: 10px;
-        padding: 20px;
-        border: 1px solid #2a2d3d;
-        text-align: center;
-    }
-    .metric-value {
-        font-size: 2.2rem;
-        font-weight: bold;
-        color: #00ffcc;
-    }
-    .metric-label {
-        font-size: 1rem;
-        color: #8c92a6;
-    }
-    </style>
-""", unsafe_allow_html=True)
+latest_tab, trends_tab, data_tab = st.tabs(["Latest Workout", "Recent Trends", "Your Data"])
+with latest_tab:
+    if not sessions:
+        st.info("No saved workouts were returned. Complete a workout or retry if the connection failed.")
+    else:
+        latest = sessions[0]
+        details = latest.get("summary") or {}
+        st.subheader(str(latest["exercise"]).replace("_", " ").title())
+        st.caption(str(latest.get("started_at", "")))
+        columns = st.columns(4)
+        if latest.get("workout_type") in {"yoga", "surya_namaskar"}:
+            valid_hold = details.get("hold_secs", details.get("valid_hold_secs", 0))
+            alignment = details.get("avg_alignment", latest.get("avg_rep_score", 0))
+            columns[0].metric("Valid hold", f"{valid_hold:.1f} s")
+            columns[1].metric("Longest hold", f"{details.get('longest_hold_secs', 0):.1f} s")
+            columns[2].metric("Alignment", f"{alignment:.1f}%")
+            columns[3].metric("Completed", "Yes" if details.get("pose_completed") else "No")
+        else:
+            columns[0].metric("Total Reps", latest.get("total_reps", 0))
+            columns[1].metric("Clean / Bad", f"{latest.get('clean_reps', 0)} / {latest.get('bad_reps', 0)}")
+            columns[2].metric("Avg Form Score", f"{latest.get('avg_rep_score', 0):.1f}%")
+            columns[3].metric("Est. Calories", f"{latest.get('calories', 0):.2f} kcal")
+        st.metric("Duration", f"{latest.get('duration_secs', 0):.1f} s")
 
-DB_PATH = "workout_history.db"
+with trends_tab:
+    st.caption("These totals cover the most recent 200 saved workouts returned by the database.")
+    if sessions:
+        frame = pd.DataFrame(sessions)
+        frame["date"] = pd.to_datetime(frame["date"], utc=True, errors="coerce")
+        columns = st.columns(4)
+        columns[0].metric("Workouts Shown", len(frame))
+        columns[1].metric("Reps Shown", int(frame["total_reps"].sum()))
+        columns[2].metric("Est. Calories Shown", f"{frame['calories'].sum():.1f} kcal")
+        columns[3].metric("Avg Score Shown", f"{frame['avg_rep_score'].mean():.1f}%")
+        st.bar_chart(frame.set_index("date")[["total_reps", "clean_reps"]])
+        st.line_chart(frame.set_index("date")[["avg_rep_score"]])
+        st.dataframe(frame.drop(columns=["summary"], errors="ignore"), use_container_width=True)
+    else:
+        st.info("No saved history is available.")
 
-# ── Data Loading Helpers ────────────────────────────────────────
-def load_db_data(user_id: str):
-    """Load sessions and reps for the currently logged-in user."""
-    try:
-        sessions = db.get_history(user_id=user_id, limit=200)
-        reps = db.get_reps_for_user(user_id=user_id, limit=2000)
-        
-        df_sessions = pd.DataFrame(sessions)
-        df_reps = pd.DataFrame(reps)
-        return df_sessions, df_reps
-    except Exception as e:
-        st.error(f"Error loading database: {e}")
-        return pd.DataFrame(), pd.DataFrame()
-
-# ── Title Header ────────────────────────────────────────────────
-st.markdown(f"<h1>{get_icon_html('feature_history', size=36)} AI Smart Fitness Trainer - Workout Dashboard</h1>", unsafe_allow_html=True)
-st.write("Track your exercise progress, form quality, and training history in real-time.")
-st.markdown("---")
-
-# ── Load Data (filtered by current user) ────────────────────────
-current_user_id = st.session_state["user_id"]
-df_sessions, df_reps = load_db_data(current_user_id)
-
-# ── Live Session View / Last Session tab ────────────────────────
-tab_live, tab_history = st.tabs(["Live Session Summary", "Historical Trends"])
-
-with tab_live:
-    st.subheader("Last Session Overview")
-
-    if os.path.exists("last_session.json"):
+with data_tab:
+    st.write("Export your saved profile, workouts, rep details, and upload records as JSON.")
+    if st.button("Prepare my data export"):
         try:
-            with open("last_session.json", "r") as fh:
-                last_session = json.load(fh)
-
-            # Render Metrics Cards
-            col1, col2, col3, col4 = st.columns(4)
-            with col1:
-                st.markdown(f"""
-                    <div class="metric-card">
-                        <div class="metric-value">{last_session.get('exercise', 'N/A')}</div>
-                        <div class="metric-label">Last Exercise</div>
-                    </div>
-                """, unsafe_allow_html=True)
-            with col2:
-                st.markdown(f"""
-                    <div class="metric-card">
-                        <div class="metric-value">{last_session.get('total_reps', 0)}</div>
-                        <div class="metric-label">Total Reps</div>
-                    </div>
-                """, unsafe_allow_html=True)
-            with col3:
-                st.markdown(f"""
-                    <div class="metric-card">
-                        <div class="metric-value">{last_session.get('clean_reps', 0)} / <span style="color:#ff4d4d">{last_session.get('bad_reps', 0)}</span></div>
-                        <div class="metric-label">Clean / Bad Reps</div>
-                    </div>
-                """, unsafe_allow_html=True)
-            with col4:
-                st.markdown(f"""
-                    <div class="metric-card">
-                        <div class="metric-value">{last_session.get('calories', 0.0):.2f} kcal</div>
-                        <div class="metric-label">Calories Burned</div>
-                    </div>
-                """, unsafe_allow_html=True)
-
-            st.write("")
-            col_l1, col_l2, col_l3 = st.columns(3)
-            with col_l1:
-                st.metric("Avg Rep Score", f"{last_session.get('avg_rep_score', 0.0):.1f} / 100")
-            with col_l2:
-                st.metric("Avg Symmetry", f"{last_session.get('avg_symmetry', 0.0):.1f}%")
-            with col_l3:
-                st.metric("Reps Per Minute (RPM)", f"{last_session.get('reps_per_min', 0.0):.1f}")
-        except Exception as e:
-            ui_alert(f"Could not load last session details: {e}", type="warning")
-    else:
-        ui_alert("No live session data found. Complete a workout to see summary here!", type="info")
-
-with tab_history:
-    st.subheader("Workout Performance History")
-
-    if df_sessions.empty:
-        ui_alert("No historical sessions found. Run the trainer to start collecting data!", type="info")
-    else:
-        # Prepare data fields
-        df_sessions['date'] = pd.to_datetime(df_sessions['date'])
-        df_sessions['date_str'] = df_sessions['date'].dt.strftime('%m-%d %H:%M')
-
-        # Summary metrics
-        total_sessions = len(df_sessions)
-        total_reps_all = df_sessions['total_reps'].sum()
-        total_calories_all = df_sessions['calories'].sum()
-        avg_score_all = df_sessions['avg_rep_score'].mean()
-
-        col_h1, col_h2, col_h3, col_h4 = st.columns(4)
-        col_h1.metric("Total Sessions", total_sessions)
-        col_h2.metric("Accumulated Reps", total_reps_all)
-        col_h3.metric("Total Calories", f"{total_calories_all:.1f} kcal")
-        col_h4.metric("Lifetime Avg Form Score", f"{avg_score_all:.1f}%")
-
-        st.write("")
-
-        # Visual charts
-        col_chart1, col_chart2 = st.columns(2)
-
-        with col_chart1:
-            st.markdown(f"**{get_icon_html('chart-bar', size=18)} Reps Per Session Over Time**", unsafe_allow_html=True)
-            chart_reps = df_sessions.set_index('date_str')[['total_reps', 'clean_reps']]
-            st.bar_chart(chart_reps)
-
-        with col_chart2:
-            st.markdown(f"**{get_icon_html('flame', size=18)} Calories Burned Per Session**", unsafe_allow_html=True)
-            chart_calories = df_sessions.set_index('date_str')[['calories']]
-            st.line_chart(chart_calories)
-
-        st.write("")
-        col_chart3, col_chart4 = st.columns(2)
-
-        with col_chart3:
-            st.markdown(f"**{get_icon_html('target', size=18)} Form Quality Score by Session**", unsafe_allow_html=True)
-            chart_scores = df_sessions.set_index('date_str')[['avg_rep_score']]
-            st.line_chart(chart_scores)
-
-        with col_chart4:
-            st.markdown(f"**{get_icon_html('activity', size=18)} Activity Breakdown by Exercise Type**", unsafe_allow_html=True)
-            ex_breakdown = df_sessions.groupby('exercise')['total_reps'].sum().reset_index()
-            st.bar_chart(ex_breakdown.set_index('exercise'))
-
-        # Show raw database tables
-        st.write("")
-        st.markdown(f"**{get_icon_html('history', size=18)} Recent Workout Logs**", unsafe_allow_html=True)
-        st.dataframe(
-            df_sessions.drop(columns=['date_str']).sort_values('date', ascending=False),
-            use_container_width=True,
-        )
+            export = db.export_user_data(user_id)
+            st.session_state["personal_export"] = {
+                "user_id": user_id, "data": json.dumps(export, indent=2, allow_nan=False)
+            }
+        except db.PersistenceError as exc:
+            st.error(str(exc))
+    saved_export = st.session_state.get("personal_export")
+    if saved_export and saved_export["user_id"] == user_id:
+        st.download_button("Download my data", saved_export["data"],
+                           file_name="my_fitness_data.json", mime="application/json")
+    st.divider()
+    st.write("Delete your saved profile and all workout/rep history. This cannot be undone.")
+    st.caption(
+        "Your login account remains active. Recent upload records remain for abuse prevention. "
+        "Active workouts will stop and unsaved results in this browser will be discarded. "
+        "Contact the deployment administrator to delete your login account."
+    )
+    confirmed = st.checkbox("I understand that my saved profile and workout history will be deleted.")
+    if st.button("Delete my saved data", disabled=not confirmed):
+        try:
+            db.delete_user_data(user_id)
+            _clear_session(preserve_auth=True)
+            st.session_state["data_deleted_notice"] = True
+            st.rerun()
+        except db.PersistenceError as exc:
+            st.error(str(exc))

@@ -1,6 +1,6 @@
-import time
 import numpy as np
 from core.tracking.surya_namaskar_tracker import SuryaNamaskarTracker, SURYA_NAMASKAR_STEPS
+from tests.tracking_helpers import Detector
 
 def test_surya_namaskar_init():
     tracker = SuryaNamaskarTracker()
@@ -15,14 +15,14 @@ def test_fallback_step_auto_advancement():
     assert tracker.current_step_config["mode"] == "fallback"
     
     img = np.zeros((480, 640, 3), dtype=np.uint8)
-    # On first update, hold_start is set and score is 100
-    tracker.update(None, img, [], draw=True)
-    assert tracker.alignment_score == 100.0
-    assert tracker.is_holding_correctly is True
+    # Timed guidance advances without certifying unmeasured form.
+    tracker.update(None, img, [], draw=True, current_time=0)
+    assert tracker.alignment_score == 0.0
+    assert tracker.is_holding_correctly is False
     
     # Simulate time passing beyond duration (5.0s)
-    tracker._hold_start = time.time() - 5.5
-    tracker.update(None, img, [], draw=True)
+    for index in range(1, 52):
+        tracker.update(None, img, [], draw=True, current_time=index / 10)
     
     # Should have advanced to Step 4 (Equestrian Pose Left)
     assert tracker.step_idx == 3
@@ -52,7 +52,7 @@ def test_strict_lunge_double_bend_rejection():
     lm_list[11] = [11, 100, 0]
     
     img = np.zeros((480, 640, 3), dtype=np.uint8)
-    tracker.update(None, img, lm_list, draw=True)
+    tracker.update(Detector(), img, lm_list, draw=True, current_time=0)
     
     # Should NOT be holding correctly because right back leg is not straight (range 155-180)
     assert tracker.is_holding_correctly is False

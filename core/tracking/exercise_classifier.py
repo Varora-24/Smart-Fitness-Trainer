@@ -18,8 +18,12 @@
 #  is selected.
 # ================================================================
 
+import math
 import numpy as np
-from core.utils.config import EXERCISE_CONFIG, FRAME_HEIGHT, CLASSIFIER_SWITCH_MARGIN
+from core.utils.config import (
+    EXERCISE_CONFIG, FRAME_HEIGHT, CLASSIFIER_SWITCH_MARGIN,
+    LANDMARK_VISIBILITY_THRESHOLD,
+)
 
 
 # Per-exercise signal weights  { exercise_key: { signal: weight } }
@@ -74,7 +78,7 @@ class ExerciseClassifier:
         # Smoothed signal values for the debug readout
         self._signals : dict  = {}
 
-    def update(self, lm_list: list, detector) -> str:
+    def update(self, lm_list: list, detector=None) -> str:
         """
         Parameters
         ----------
@@ -87,6 +91,18 @@ class ExerciseClassifier:
         """
         if not lm_list or len(lm_list) < 29:
             return self.exercise
+        if detector is not None and hasattr(detector, "results"):
+            pose = getattr(detector.results, "pose_landmarks", None)
+            landmarks = getattr(pose, "landmark", []) if pose else []
+            required = (11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28)
+            if not all(index < len(landmarks)
+                       and math.isfinite(float(landmarks[index].visibility))
+                       and landmarks[index].visibility >= LANDMARK_VISIBILITY_THRESHOLD
+                       for index in required):
+                self._scores = {key: 0.0 for key in EXERCISE_CONFIG}
+                self._frame = 0
+                self._pending_candidate, self._pending_count = None, 0
+                return self.exercise
 
         self._frame += 1
         signals = self._compute_signals(lm_list, detector)
@@ -125,17 +141,75 @@ class ExerciseClassifier:
 
         return self.exercise
 
+    @classmethod
+    def classify_samples(cls, lm_samples: list) -> tuple[str | None, float]:
+        """Classify a complete clip without the live stream's hysteresis/default.
+
+        Each sample supplies its own geometry; there is no dependency on the
+        detector's last frame. Ambiguous or undersampled clips return
+        None. Confidence is the winner's share of the top two heuristic scores,
+        not a calibrated probability of a correct classification.
+        """
+        chains = [(23, 25, 27), (24, 26, 28), (11, 13, 15),
+                  (12, 14, 16), (11, 23, 25), (12, 24, 26)]
+
+        def usable(sample):
+            if not sample or len(sample) < 29:
+                return False
+            try:
+                for first, middle, last in chains:
+                    points = [sample[index][1:3] for index in (first, middle, last)]
+                    if any(len(point) != 2 or not all(math.isfinite(float(value)) for value in point)
+                           for point in points):
+                        return False
+                    if points[0] == points[1] or points[1] == points[2]:
+                        return False
+            except (IndexError, TypeError, ValueError):
+                return False
+            return True
+
+        valid = [sample for sample in lm_samples if usable(sample)]
+        if len(valid) < 5:
+            return None, 0.0
+        instance = cls()
+        totals = {key: 0.0 for key in _SIGNAL_WEIGHTS}
+        for sample in valid:
+            signals = instance._compute_signals(sample)
+            for key, weights in _SIGNAL_WEIGHTS.items():
+                totals[key] += sum(signals.get(signal, 0) * weight for signal, weight in weights.items())
+        ranked = sorted(totals, key=lambda key: totals[key], reverse=True)
+        winner, runner = ranked[:2]
+        best, second = totals[winner], totals[runner]
+        confidence = best / (best + second) if best + second else 0.0
+        if best / len(valid) < 2.0 or best <= second * CLASSIFIER_SWITCH_MARGIN:
+            return None, confidence
+        return winner, confidence
+
+    classify_batch = classify_samples
+
     # ── Signal computation ────────────────────────────────────
-    def _compute_signals(self, lm_list: list, detector) -> dict:
+    def _compute_signals(self, lm_list: list, detector=None) -> dict:
         """
         Compute normalised [0, 1] signal values from pose landmarks.
         1.0 = signal strongly present, 0.0 = not present.
         """
         signals = {}
 
+        def angle(p1, p2, p3):
+            # A detector is permitted for live callers and existing adapters.
+            # Batch classification always computes from this specific sample.
+            if detector is not None:
+                return detector.find_angle(None, p1, p2, p3, draw=False)
+            a, b, c = (lm_list[p][1:3] for p in (p1, p2, p3))
+            u, v = (a[0] - b[0], a[1] - b[1]), (c[0] - b[0], c[1] - b[1])
+            if math.hypot(*u) == 0 or math.hypot(*v) == 0:
+                return 0.0
+            result = abs(math.degrees(math.atan2(v[1], v[0]) - math.atan2(u[1], u[0])))
+            return min(result, 360 - result)
+
         # ── Knee flex: both knees bending ────────────────────
-        kl = detector.find_angle(None, 23, 25, 27, draw=False)
-        kr = detector.find_angle(None, 24, 26, 28, draw=False)
+        kl = angle(23, 25, 27)
+        kr = angle(24, 26, 28)
         knee_avg = (kl + kr) / 2.0
         # Deep knee bend: angle ≈ 90°.  Standing: ≈ 170°.
         # Signal is strong (1.0) when knee_avg ≈ 90-120, weak at >160
@@ -143,16 +217,16 @@ class ExerciseClassifier:
             np.interp(knee_avg, (90, 170), (1.0, 0.0)), 0, 1))
 
         # ── Elbow flex ────────────────────────────────────────
-        el = detector.find_angle(None, 11, 13, 15, draw=False)
-        er = detector.find_angle(None, 12, 14, 16, draw=False)
+        el = angle(11, 13, 15)
+        er = angle(12, 14, 16)
         elbow_avg = (el + er) / 2.0
         signals["elbow_flex"] = float(np.clip(
             np.interp(elbow_avg, (60, 170), (1.0, 0.0)), 0, 1))
 
         # ── Hip angle (torso inclination) ─────────────────────
         # Angle at hip (shoulder→hip→knee).  Upright ≈ 170-180°.
-        hl = detector.find_angle(None, 11, 23, 25, draw=False)
-        hr = detector.find_angle(None, 12, 24, 26, draw=False)
+        hl = angle(11, 23, 25)
+        hr = angle(12, 24, 26)
         hip_avg = (hl + hr) / 2.0
         signals["hip_upright"] = float(np.clip(
             np.interp(hip_avg, (100, 175), (0.0, 1.0)), 0, 1))

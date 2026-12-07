@@ -19,6 +19,7 @@ import numpy as np
 from core.utils.config import (
     YOGA_POSE_CONFIG,
     COLOR_GREEN, COLOR_RED, COLOR_ORANGE, COLOR_WHITE,
+    LANDMARK_VISIBILITY_THRESHOLD, TRACKING_GAP_SECONDS,
 )
 
 logger = logging.getLogger("yoga_tracker")
@@ -27,17 +28,19 @@ logger = logging.getLogger("yoga_tracker")
 def _compute_angle(lm_list: list, p1: int, p2: int, p3: int) -> float:
     """
     Compute interior angle at landmark p2 using the exact same atan2
-    formula as PoseDetector.find_angle(). Returns 0.0 if any landmark
-    is missing.
+    formula as PoseDetector.find_angle(). Returns NaN for missing or
+    degenerate geometry.
 
     lm_list: list of [landmark_id, pixel_x, pixel_y]
     """
     max_idx = max(p1, p2, p3)
     if not lm_list or max_idx >= len(lm_list):
-        return 0.0
+        return float("nan")
     x1, y1 = lm_list[p1][1], lm_list[p1][2]
     x2, y2 = lm_list[p2][1], lm_list[p2][2]
     x3, y3 = lm_list[p3][1], lm_list[p3][2]
+    if (x1 == x2 and y1 == y2) or (x2 == x3 and y2 == y3):
+        return float("nan")
     angle = math.degrees(
         math.atan2(y3 - y2, x3 - x2) - math.atan2(y1 - y2, x1 - x2)
     )
@@ -49,9 +52,9 @@ def _compute_angle(lm_list: list, p1: int, p2: int, p3: int) -> float:
 def _check_in_range(angle: float, lo: float, hi: float) -> tuple[bool, float]:
     """
     Returns (in_range, score_0_to_100).
-    Score is 100 at centre of range, decays to 0 at the boundary and below.
+    Score is 100 at centre, 80 at an accepted boundary, and decays outside it.
     """
-    if angle == 0.0:                       # landmark missing
+    if not math.isfinite(angle):
         return False, 0.0
     in_range = lo <= angle <= hi
     centre = (lo + hi) / 2.0
@@ -103,6 +106,7 @@ class YogaPoseTracker:
         # Expose for overlays
         self.is_holding_correctly: bool  = False
         self.hold_duration_secs:   float = 0.0
+        self._last_update_time: float | None = None
 
         logger.info("YogaPoseTracker initialised for %s", pose_key)
 
@@ -113,6 +117,7 @@ class YogaPoseTracker:
         img: np.ndarray,
         lm_list: list,
         draw: bool = True,
+        current_time: float | None = None,
     ) -> None:
         """
         Evaluate current alignment and update hold timer.
@@ -125,8 +130,23 @@ class YogaPoseTracker:
         lm_list  : list of [id, x_px, y_px] from PoseDetector.find_position()
         draw     : overlay alignment info on img
         """
+        now = time.monotonic() if current_time is None else float(current_time)
+        if not math.isfinite(now):
+            raise ValueError("Frame timestamp must be finite")
+        if self._last_update_time is not None:
+            if now <= self._last_update_time:
+                return
+            if now - self._last_update_time > TRACKING_GAP_SECONDS:
+                self._reset_hold()
+        self._last_update_time = now
         checks = self._cfg.get("landmark_checks", [])
-        if not lm_list or not checks:
+        pose = getattr(getattr(detector, "results", None), "pose_landmarks", None)
+        landmarks = getattr(pose, "landmark", []) if pose else []
+        required = {i for check in checks for i in check["chain"]}
+        visible = all(i < len(landmarks) and math.isfinite(float(landmarks[i].visibility))
+                      and landmarks[i].visibility >= LANDMARK_VISIBILITY_THRESHOLD
+                      for i in required)
+        if not lm_list or not checks or not visible:
             self.is_holding_correctly = False
             self.alignment_score      = 0.0
             self.active_feedback      = "Position yourself in front of the camera"
@@ -153,11 +173,10 @@ class YogaPoseTracker:
 
         n = len(checks)
         self.alignment_score     = round(total_score / n, 1) if n else 0.0
-        self.is_holding_correctly = self.alignment_score >= self._threshold
+        self.is_holding_correctly = all_in_range and self.alignment_score >= self._threshold
         self.active_feedback      = worst_msg if not all_in_range else ""
 
         # ── Hold timer ───────────────────────────────────────────
-        now = time.time()
         if self.is_holding_correctly:
             if self._hold_start is None:
                 self._hold_start = now
@@ -167,13 +186,14 @@ class YogaPoseTracker:
         else:
             self._reset_hold()
 
-        if draw:
+        if draw and img is not None:
             self._draw_overlay(img, lm_list)
 
     def reset_completion(self) -> None:
         """Allow re-triggering the completed state for a new hold."""
         self.pose_completed = False
         self._reset_hold()
+        self._last_update_time = None
 
     # ── Helpers ───────────────────────────────────────────────────
     def _reset_hold(self) -> None:

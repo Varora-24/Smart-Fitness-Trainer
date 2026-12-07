@@ -1,5 +1,7 @@
 import pytest  # noqa: F401
 import numpy as np
+import math
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 from core.tracking.pose_module import PoseDetector
 
@@ -22,7 +24,7 @@ def test_pose_detector_initializes_with_model_file(mock_base_options, mock_creat
     detector = PoseDetector()
     
     # Assert model path passed to BaseOptions
-    mock_base_options.assert_called_with(model_asset_path="models/pose_landmarker_lite.task")
+    mock_base_options.assert_called_with(model_asset_path=str(Path(__file__).resolve().parents[1] / "core" / "resources" / "pose_landmarker_lite.task"))
     assert mock_create.called
     assert detector._frame_timestamp_ms == 0
     # Must initialise results and lm_list
@@ -111,8 +113,8 @@ def test_find_angle_matches_known_geometry(mock_create):
     assert angle == 90.0
 
 @patch("mediapipe.tasks.python.vision.PoseLandmarker.create_from_options")
-def test_find_angle_missing_landmarks_returns_zero(mock_create):
-    """Ensure find_angle returns 0.0 if not enough landmarks are detected."""
+def test_find_angle_missing_landmarks_returns_nan(mock_create):
+    """Missing geometry must not be treated as a measured angle."""
     detector = PoseDetector()
     
     # Only 2 landmarks detected
@@ -126,4 +128,32 @@ def test_find_angle_missing_landmarks_returns_zero(mock_create):
     
     # Asking for an angle using a missing landmark (index 2)
     angle = detector.find_angle(dummy_img, 0, 1, 2, draw=False)
-    assert angle == 0.0
+    assert math.isnan(angle)
+
+
+@patch("mediapipe.tasks.python.vision.PoseLandmarker.create_from_options")
+def test_coincident_landmarks_do_not_produce_a_measured_angle(mock_create):
+    detector = PoseDetector()
+    detector.lm_list = [[0, 10, 10], [1, 10, 10], [2, 20, 20]]
+    assert math.isnan(detector.find_angle(None, 0, 1, 2, draw=False))
+
+
+@patch("mediapipe.tasks.python.vision.PoseLandmarker.create_from_options")
+def test_close_releases_native_detector_once(mock_create):
+    detector = PoseDetector()
+    detector.close()
+    detector.close()
+    mock_create.return_value.close.assert_called_once()
+    with pytest.raises(RuntimeError, match="closed"):
+        detector.find_pose(np.zeros((10, 10, 3), dtype=np.uint8))
+
+
+def test_invalid_model_complexity_is_explicit():
+    with pytest.raises(ValueError, match="model_complexity"):
+        PoseDetector(model_complexity=4)
+
+
+@patch("mediapipe.tasks.python.vision.PoseLandmarker.create_from_options")
+def test_static_mode_overrides_video_tracking(mock_create):
+    detector = PoseDetector(static_image_mode=True, video_mode=True)
+    assert not detector._video_mode

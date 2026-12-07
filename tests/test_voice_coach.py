@@ -1,25 +1,29 @@
-# ================================================================
-#  tests/test_voice_coach.py  –  Voice coach unit tests
-# ================================================================
-
+"""Voice worker lifecycle checks; no actual speech subprocess is started."""
+from threading import Event
 from unittest.mock import patch
-import core.utils.voice_coach as voice_coach
-import time
 
-# ── Test 1.4: Single pyttsx3 init call & engine reuse ───────────
-@patch("subprocess.Popen")
-def test_voice_coach_single_init(mock_popen):
-    # Enable voice
-    with patch("core.utils.voice_coach.VOICE_ENABLED", True), \
-         patch("core.utils.voice_coach._ENGINE_AVAILABLE", True):
+from core.utils.voice_coach import VoiceCoach
 
-        coach = voice_coach.VoiceCoach()
 
-        # Call say multiple times
+def test_voice_worker_stays_busy_until_subprocess_finishes():
+    entered, release = Event(), Event()
+
+    def speak(*args, **kwargs):
+        assert kwargs["timeout"] == 20
+        entered.set()
+        assert release.wait(2)
+
+    with patch("core.utils.voice_coach._ENGINE_AVAILABLE", True), \
+         patch("subprocess.run", side_effect=speak):
+        coach = VoiceCoach()
         coach.say("Hello")
-        coach.say("World")
+        assert entered.wait(2)
+        assert coach._busy
+        release.set()
 
-        # Because of cooldown and threading, wait a tiny bit
-        time.sleep(0.1)
 
-        assert mock_popen.call_count >= 1
+def test_browser_phrase_does_not_require_desktop_tts():
+    with patch("core.utils.voice_coach._ENGINE_AVAILABLE", False):
+        coach = VoiceCoach()
+        coach.say("Keep good form", is_browser=True)
+        assert coach.get_browser_phrase()[0] == "Keep good form"

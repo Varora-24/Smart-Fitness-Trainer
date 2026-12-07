@@ -1,40 +1,46 @@
+"""Quota permits are one atomic server operation and fail closed."""
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import pytest
 import core.data.db as db
 
-def test_check_upload_limit_allowed():
-    """Verify check_upload_limit allows upload when count < limit."""
-    mock_client = MagicMock()
-    mock_res = MagicMock()
-    mock_res.count = 2  # 2 uploads in last hour
-    
-    # Mocking client.table("upload_logs").select(...).eq(...).gte(...).execute()
-    mock_client.table.return_value.select.return_value.eq.return_value.gte.return_value.execute.return_value = mock_res
-    
-    with patch("core.data.db._get_client", return_value=mock_client):
-        allowed, reason = db.check_upload_limit("test_user_id", limit=5)
-        assert allowed is True
-        assert reason == ""
 
-def test_check_upload_limit_exceeded():
-    """Verify check_upload_limit rejects upload when count >= limit."""
-    mock_client = MagicMock()
-    mock_res = MagicMock()
-    mock_res.count = 5  # 5 uploads in last hour (limit is 5)
-    
-    mock_client.table.return_value.select.return_value.eq.return_value.gte.return_value.execute.return_value = mock_res
-    
-    with patch("core.data.db._get_client", return_value=mock_client):
-        allowed, reason = db.check_upload_limit("test_user_id", limit=5)
-        assert allowed is False
-        assert reason == "limit_exceeded"
+@pytest.mark.parametrize("payload,expected", [
+    (True, (True, "")), (False, (False, "limit_exceeded")),
+    (None, (False, "db_error")), ({"allowed": True}, (False, "db_error")),
+])
+def test_reserve_upload_calls_only_atomic_rpc(payload, expected):
+    client = MagicMock()
+    client.auth.get_user.return_value = SimpleNamespace(user=SimpleNamespace(id="owner"))
+    client.rpc.return_value.execute.return_value.data = payload
+    with patch.object(db, "_get_client", return_value=client):
+        assert db.reserve_upload("owner") == expected
+    client.rpc.assert_called_once_with("reserve_upload", {})
+    client.table.assert_not_called()
 
-def test_check_upload_limit_db_error():
-    """Verify check_upload_limit fail-safes securely if DB throws exception."""
-    mock_client = MagicMock()
-    
-    mock_client.table.return_value.select.return_value.eq.return_value.gte.return_value.execute.side_effect = Exception("DB Timeout")
-    
-    with patch("core.data.db._get_client", return_value=mock_client):
-        allowed, reason = db.check_upload_limit("test_user_id", limit=5)
-        assert allowed is False  # Must fail-safe securely!
-        assert reason == "db_error"
+
+def test_reservation_failure_rejects_processing():
+    client = MagicMock()
+    client.auth.get_user.return_value = SimpleNamespace(user=SimpleNamespace(id="owner"))
+    client.rpc.return_value.execute.side_effect = RuntimeError("database offline")
+    with patch.object(db, "_get_client", return_value=client):
+        assert db.reserve_upload("owner") == (False, "db_error")
+
+
+def test_reservation_cannot_impersonate_another_user():
+    client = MagicMock()
+    client.auth.get_user.return_value = SimpleNamespace(user=SimpleNamespace(id="owner"))
+    with patch.object(db, "_get_client", return_value=client):
+        assert db.reserve_upload("victim") == (False, "db_error")
+    client.rpc.assert_not_called()
+
+
+def test_client_cannot_change_server_quota():
+    with pytest.raises(ValueError):
+        db.reserve_upload("owner", limit=100)
+
+
+def test_legacy_separate_logging_is_not_silently_accepted():
+    with pytest.raises(db.PersistenceError):
+        db.log_upload("owner")

@@ -6,6 +6,7 @@ Contains robust rendering utilities for Streamlit pages within the recognized co
 
 from __future__ import annotations
 import os
+import json
 from pathlib import Path
 import streamlit as st
 import streamlit.components.v1 as components
@@ -31,13 +32,13 @@ def render_tts_bridge(phrase: str, ts: float, key_prefix: str = "tts") -> None:
     st.session_state[session_key] = ts
 
     # Sanitize phrase for JavaScript insertion
-    safe_phrase = phrase.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+    safe_phrase = json.dumps(phrase).replace("<", "\\u003c")
 
     components.html(
         f"""
         <script>
         (function() {{
-            console.log("[SmartTrainer TTS] New voice cue queued: '{safe_phrase}' (ts: {ts})");
+            const phrase = {safe_phrase};
             try {{
                 // Always check local window scope first to prevent cross-origin SecurityErrors
                 var win = ('speechSynthesis' in window) ? window : (window.parent && 'speechSynthesis' in window.parent ? window.parent : null);
@@ -57,14 +58,14 @@ def render_tts_bridge(phrase: str, ts: float, key_prefix: str = "tts") -> None:
 
                 // 3. Asynchronously yield event loop after cancel() so audio hardware cleanly resets
                 setTimeout(function() {{
-                    var u = new win.SpeechSynthesisUtterance("{safe_phrase}");
+                    var u = new win.SpeechSynthesisUtterance(phrase);
                     u.rate = 1.05;
                     u.volume = 1.0;
 
                     win._ttsUtterances.push(u);
 
                     u.onstart = function() {{
-                        console.log("[SmartTrainer TTS] Speaking audio: '{safe_phrase}'");
+                        console.log("[SmartTrainer TTS] Speaking audio");
                     }};
                     u.onend = function() {{
                         console.log("[SmartTrainer TTS] Speech completed cleanly.");

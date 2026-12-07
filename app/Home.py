@@ -14,8 +14,8 @@ def dashboard():
     inject_custom_sidebar_icons()
     
     ui_alert(
-        "**Pro Trainer Ready** — All core systems (Live Trainer, Video Analysis, "
-        "Nutrition, Supplements, Google OAuth login) are operational!",
+        "Choose live coaching, video analysis, yoga, or nutrition estimates. "
+        "Camera and video frames are processed on this server; saved metrics belong to your account.",
         type="info"
     )
 

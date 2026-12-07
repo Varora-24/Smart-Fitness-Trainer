@@ -1,25 +1,21 @@
-# ================================================================
-#  docker-compose.yml  –  Docker Compose configuration
-# ================================================================
-
+# Deployment config; credentials are injected at runtime, never baked into images.
 services:
   trainer-web:
     build: .
-    container_name: fitness_trainer_web
     ports:
       - "8501:8501"
-    volumes:
-      - .:/app
     environment:
-      - PYTHONUNBUFFERED=1
-
-  trainer-app:
-    build: .
-    container_name: fitness_trainer_app
-    devices:
-      - "/dev/video0:/dev/video0" # Maps the webcam device (Linux hosts only)
-    volumes:
-      - .:/app
-    environment:
-      - DISPLAY=${DISPLAY:-:0}
-    command: ["python", "main.py", "--source", "webcam"]
+      SUPABASE_URL: ${SUPABASE_URL:?Set SUPABASE_URL}
+      SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY:?Set SUPABASE_ANON_KEY}
+      OAUTH_REDIRECT_URL: ${OAUTH_REDIRECT_URL:-http://localhost:8501}
+      SMARTTRAINER_MAX_LIVE_STREAMS: ${SMARTTRAINER_MAX_LIVE_STREAMS:-2}
+      TURN_URL: ${TURN_URL:-}
+      TURN_USERNAME: ${TURN_USERNAME:-}
+      TURN_CREDENTIAL: ${TURN_CREDENTIAL:-}
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+      - /home/trainer/.cache:size=64m,uid=10001,gid=10001
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped

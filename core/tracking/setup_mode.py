@@ -3,8 +3,6 @@
 # ============================================================
 #  CameraSetup  : checks that all body parts are visible
 #                 before allowing the workout to start.
-#  AutoDetector : looks at joint angles each frame and
-#                 guesses which exercise the user is doing.
 # ============================================================
 
 import time
@@ -12,7 +10,7 @@ import cv2
 from collections import deque
 from core.utils.config import (
     SETUP_LANDMARKS, SETUP_VISIBILITY_THRESHOLD,
-    SETUP_HOLD_SECONDS, EXERCISE_CONFIG,
+    SETUP_HOLD_SECONDS,
     FRAME_WIDTH, FRAME_HEIGHT,
     COLOR_GREEN, COLOR_RED, COLOR_WHITE,
     COLOR_CYAN, COLOR_ORANGE,
@@ -66,8 +64,8 @@ class CameraSetup:
 
         if sufficient:
             if self._hold_start is None:
-                self._hold_start = time.time()
-            elapsed = time.time() - self._hold_start
+                self._hold_start = time.monotonic()
+            elapsed = time.monotonic() - self._hold_start
             if elapsed >= SETUP_HOLD_SECONDS:
                 return True          # ready to start!
         else:
@@ -110,7 +108,7 @@ class CameraSetup:
 
         # Progress bar (time held)
         if self._hold_start is not None:
-            elapsed = time.time() - self._hold_start
+            elapsed = time.monotonic() - self._hold_start
             pct     = min(elapsed / SETUP_HOLD_SECONDS, 1.0)
             bar_w   = 400
             bx      = FRAME_WIDTH // 2 - bar_w // 2
@@ -133,8 +131,8 @@ class CameraSetup:
                 continue
             lms = results.pose_landmarks.landmark
             status[part] = all(
-                lms[i].visibility >= SETUP_VISIBILITY_THRESHOLD
-                for i in ids if i < len(lms)
+                i < len(lms) and lms[i].visibility >= SETUP_VISIBILITY_THRESHOLD
+                for i in ids
             )
         return status
 
@@ -170,116 +168,3 @@ class CameraSetup:
             return "Great! Hold still to start…"
 
         return "Adjust your position so your full body is visible"
-
-
-# ═══════════════════════════════════════════════════════════════
-class AutoDetector:
-    """
-    ISSUE 6: Improved exercise auto-detector using a multi-factor
-    scoring system instead of simple if/elif voting.
-
-    Each frame computes a confidence score for every exercise using:
-      - knee angle  (squat indicator)
-      - elbow angle (curl/pushup indicator)
-      - hip angle   (torso orientation: upright vs horizontal)
-      - torso tilt  (shoulder-hip vertical alignment)
-
-    Scores are accumulated over a rolling window, then the exercise
-    with the highest cumulative score wins.
-    """
-
-    _HISTORY = 45   # frames per detection window (~1.5 s at 30 fps)
-
-    def __init__(self):
-        self.exercise  : str  = "squats"
-        # Accumulate float scores per exercise each window
-        self._scores   : dict = {k: 0.0 for k in EXERCISE_CONFIG}
-        self._frame    : int  = 0
-
-    def update(self, lm_list: list, detector) -> str:
-        """
-        Parameters
-        ----------
-        lm_list  : landmark list from PoseDetector.find_position()
-        detector : PoseDetector instance (for find_angle, lm_list)
-
-        Returns
-        -------
-        Current best-guess exercise key string.
-        """
-        if not lm_list or len(lm_list) < 29:
-            return self.exercise
-
-        self._frame += 1
-
-        # ── Sample joint angles ──────────────────────────────
-        knee_l  = detector.find_angle(None, 23, 25, 27, draw=False)
-        knee_r  = detector.find_angle(None, 24, 26, 28, draw=False)
-        knee    = (knee_l + knee_r) / 2.0
-
-        elbow_l = detector.find_angle(None, 11, 13, 15, draw=False)
-        elbow_r = detector.find_angle(None, 12, 14, 16, draw=False)
-        elbow   = (elbow_l + elbow_r) / 2.0
-
-        # Hip angle = shoulder-hip-knee (torso inclination)
-        hip_l   = detector.find_angle(None, 11, 23, 25, draw=False)
-        hip_r   = detector.find_angle(None, 12, 24, 26, draw=False)
-        hip     = (hip_l + hip_r) / 2.0
-
-        # Torso tilt: vertical distance between shoulder mid and hip mid
-        # Positive = upright; negative/small = leaning forward (pushup)
-        sh_y  = (lm_list[11][2] + lm_list[12][2]) / 2.0
-        hip_y = (lm_list[23][2] + lm_list[24][2]) / 2.0
-        kn_y  = (lm_list[25][2] + lm_list[26][2]) / 2.0
-        # Normalise torso length so distance is scale-independent
-        torso_len = max(abs(hip_y - sh_y), 1)
-        # How far knees are below hips relative to torso (0=standing, +ve=squatting)
-        knee_drop = (kn_y - hip_y) / torso_len
-
-        # ── Per-exercise scoring ─────────────────────────────
-        # Each condition contributes a weighted confidence point.
-
-        squat_score = 0.0
-        # Knees bending in squat range
-        if 150 < knee < 230:
-            squat_score += 3.0
-        # Torso upright (hip angle large)
-        if hip > 140:
-            squat_score += 2.0
-        # Knees visibly below hips (user crouching)
-        if knee_drop > 0.3:
-            squat_score += 2.0
-
-        pushup_score = 0.0
-        # Elbows bending
-        if 180 < elbow < 290:
-            pushup_score += 3.0
-        # Torso inclined / horizontal (hip angle small)
-        if hip < 130:
-            pushup_score += 3.0
-        # Knees roughly level with hips (lying flat)
-        if abs(knee_drop) < 0.2:
-            pushup_score += 2.0
-
-        curl_score = 0.0
-        # Elbow flexion similar to pushups but...
-        if 180 < elbow < 290:
-            curl_score += 2.0
-        # ...torso is upright (not leaning like pushup)
-        if hip > 140:
-            curl_score += 3.0
-        # Knees straight (standing)
-        if knee > 155:
-            curl_score += 2.0
-
-        self._scores["squats"]  += squat_score
-        self._scores["pushups"] += pushup_score
-        self._scores["curls"]   += curl_score
-
-        # Every _HISTORY frames: pick winner, reset
-        if self._frame >= self._HISTORY:
-            self.exercise = max(self._scores, key=lambda k: float(self._scores[k]))
-            self._scores  = {k: 0.0 for k in EXERCISE_CONFIG}
-            self._frame   = 0
-
-        return self.exercise

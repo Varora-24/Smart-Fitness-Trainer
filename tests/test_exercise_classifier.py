@@ -133,3 +133,36 @@ def test_classifier_still_switches_on_genuine_sustained_change():
         clf.update(lm_list, detector)
 
     assert clf.exercise == "curls"
+
+
+def _curl_sample(curl=True):
+    positions = {
+        11: (250, 150), 12: (450, 150), 13: (250, 250), 14: (450, 250),
+        15: (270, 160) if curl else (250, 350),
+        16: (430, 160) if curl else (450, 350),
+        23: (250, 350), 24: (450, 350), 25: (250, 500), 26: (450, 500),
+        27: (250, 650), 28: (450, 650),
+    }
+    return [[index, *positions.get(index, (100, 100))] for index in range(33)]
+
+
+def test_batch_classification_uses_each_sample_and_has_no_squat_default():
+    exercise, confidence = ExerciseClassifier.classify_samples([_curl_sample() for _ in range(90)])
+    assert exercise == "curls"
+    assert 0.5 < confidence <= 1
+    assert ExerciseClassifier.classify_samples([_curl_sample(False) for _ in range(90)])[0] is None
+
+
+def test_batch_rejects_undersampled_and_degenerate_clips():
+    assert ExerciseClassifier.classify_samples([_curl_sample()] * 4) == (None, 0.0)
+    assert ExerciseClassifier.classify_samples([[[index, 0, 0] for index in range(33)]] * 90) == (None, 0.0)
+
+
+def test_live_classifier_does_not_accumulate_occluded_joint_evidence():
+    from tests.tracking_helpers import Detector
+    detector = Detector("curls")
+    detector.results.pose_landmarks.landmark[13].visibility = 0
+    classifier = ExerciseClassifier()
+    for _ in range(200):
+        assert classifier.update(_curl_sample(), detector) == "squats"
+    assert classifier._frame == 0

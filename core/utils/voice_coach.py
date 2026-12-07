@@ -186,8 +186,10 @@ except Exception as e:
     import logging
     logging.warning(f"Ignored exception in voice_coach.py: {{e}}")
 '''
-            subprocess.Popen([sys.executable, "-c", script], 
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0)
+            subprocess.run(
+                [sys.executable, "-c", script], check=False, timeout=20,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+            )
         except Exception as e:
             logger.debug(f"Voice coach speech failed (non-fatal): {e}")
         finally:

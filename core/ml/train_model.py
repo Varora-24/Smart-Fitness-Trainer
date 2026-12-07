@@ -1,103 +1,107 @@
-# ================================================================
-#  train_model.py  –  Standalone ML training script
-# ================================================================
-#  Run AFTER collecting rep data with the trainer:
-#
-#      python train_model.py
-#
-#  Reads  : rep_dataset.csv   (collected during workouts)
-#  Writes : rep_quality_model.pkl
-#
-#  Model  : GradientBoostingClassifier (good accuracy, fast predict)
-#  Output : probability that a rep is "good_rep" (0.0 – 1.0)
-#
-#  During runtime, main.py loads the .pkl and blends the ML score
-#  with the rule-based score:
-#      final = 0.6 * rule_score + 0.4 * ml_prob * 100
-# ================================================================
+"""Train only on independently reviewed reps, evaluating on held-out people.
 
-import os
-import sys
+Run ``python -m core.ml.train_model`` after adding ``expert_label``
+(``good_rep``/``bad_rep``), ``label_source=expert`` and ``participant_id`` to
+reviewed feature rows. Automatically generated ``rep_label`` is never a target.
+"""
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import skops.io as sio
-
-from sklearn.ensemble import GradientBoostingClassifier
-from sklearn.model_selection import train_test_split, cross_val_score
-from sklearn.preprocessing import LabelEncoder
-from sklearn.metrics import classification_report, accuracy_score
 
 from core.utils.config import DATASET_CSV_PATH, MODEL_SKOPS_PATH
 
-# Feature columns used for training
 FEATURE_COLS = ["symmetry", "range_of_motion", "posture", "control"]
-LABEL_COL    = "rep_label"
+LABEL_COL = "expert_label"
+FEATURE_SCHEMA = 1
 
 
 def load_data(path: str) -> tuple:
-    """Load and validate the dataset CSV."""
-    if not os.path.isfile(path):
-        print(f"[train] Dataset not found: {path}")
-        print("        Run the AI Fitness Trainer and collect reps first.")
-        sys.exit(1)
+    """Reject self-labels, missing provenance, invalid metrics and tiny datasets."""
+    if not Path(path).is_file():
+        raise ValueError(f"Dataset not found: {path}. Collect and independently review reps first.")
+    frame = pd.read_csv(path)
+    required = {*FEATURE_COLS, LABEL_COL, "label_source", "participant_id"}
+    missing = required - set(frame.columns)
+    if missing:
+        raise ValueError(f"Training requires expert review columns; missing: {', '.join(sorted(missing))}")
+    if len(frame) < 20:
+        raise ValueError("At least 20 independently reviewed reps are required")
+    if frame[list(required)].isna().any().any():
+        raise ValueError("Training columns must not contain missing values")
+    if not frame["label_source"].eq("expert").all():
+        raise ValueError("Only expert labels may train the model; rule/model labels are excluded")
+    if not frame[LABEL_COL].isin(["good_rep", "bad_rep"]).all():
+        raise ValueError("expert_label must be good_rep or bad_rep")
+    groups = frame["participant_id"].astype(str).str.strip().to_numpy()
+    if any(not group for group in groups) or len(set(groups)) < 5:
+        raise ValueError("At least five distinct, non-empty participant IDs are required")
+    try:
+        features = frame[FEATURE_COLS].to_numpy(dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Features must be numeric") from exc
+    if not np.isfinite(features).all() or (features < 0).any() or (features > 100).any():
+        raise ValueError("Features must be finite scores in the range 0..100")
+    labels = frame[LABEL_COL].to_numpy()
+    if set(labels) != {"good_rep", "bad_rep"} or min(pd.Series(labels).value_counts()) < 5:
+        raise ValueError("At least five expert examples of each quality class are required")
+    return features, labels, groups
 
-    df = pd.read_csv(path)
-    print(f"[train] Loaded {len(df)} rows from {path}")
-    print(f"        Label distribution:\n{df[LABEL_COL].value_counts()}\n")
 
-    if len(df) < 20:
-        print("[train] WARNING: Very few samples. Collect more reps for "
-              "reliable training.")
+def group_holdout(labels: np.ndarray, groups: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Find a deterministic participant-disjoint split with both quality classes."""
+    labels, groups = np.asarray(labels), np.asarray(groups)
+    if len(labels) != len(groups):
+        raise ValueError("Each label needs a participant ID")
+    unique = np.unique(groups)
+    if len(unique) < 5:
+        raise ValueError("At least five participants are required for a held-out evaluation")
+    rng = np.random.default_rng(42)
+    holdout_count = max(1, int(np.ceil(len(unique) * 0.2)))
+    for _ in range(1000):
+        held_out = rng.choice(unique, holdout_count, replace=False)
+        test_mask = np.isin(groups, held_out)
+        train_idx, test_idx = np.flatnonzero(~test_mask), np.flatnonzero(test_mask)
+        if set(labels[train_idx]) == {"good_rep", "bad_rep"} and set(labels[test_idx]) == {"good_rep", "bad_rep"}:
+            return train_idx, test_idx
+    raise ValueError("Cannot hold out whole participants with both classes; collect more balanced reviewed data")
 
-    X = df[FEATURE_COLS].values.astype(float)
-    y = df[LABEL_COL].values
-    return X, y
 
+def train(features: np.ndarray, labels: np.ndarray, groups: np.ndarray):
+    train_idx, test_idx = group_holdout(labels, groups)
+    # Native sklearn dependencies load only when explicitly training a model.
+    from sklearn.ensemble import GradientBoostingClassifier
+    from sklearn.metrics import classification_report, accuracy_score
 
-def train(X: np.ndarray, y: np.ndarray) -> GradientBoostingClassifier:
-    """Train a GradientBoostingClassifier and report metrics."""
-    le = LabelEncoder()
-    y_enc = le.fit_transform(y)   # "bad_rep" → 0, "good_rep" → 1
-
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y_enc, test_size=0.20, random_state=42, stratify=y_enc
-    )
-
-    model = GradientBoostingClassifier(
-        n_estimators  = 150,
-        learning_rate = 0.1,
-        max_depth     = 3,
-        random_state  = 42,
-    )
-    model.fit(X_train, y_train)
-
-    # Cross-validation
-    cv_scores = cross_val_score(model, X, y_enc, cv=5, scoring="accuracy")
-    print(f"[train] 5-fold CV accuracy: {cv_scores.mean():.3f} "
-          f"(+/- {cv_scores.std():.3f})")
-
-    # Test set report
-    y_pred = model.predict(X_test)
-    print(f"[train] Test accuracy: {accuracy_score(y_test, y_pred):.3f}")
-    print(classification_report(y_test, y_pred,
-                                target_names=le.classes_))
-
-    # Attach the label encoder so we can decode predictions later
-    model._label_encoder = le
+    target = np.array([1 if label == "good_rep" else 0 for label in labels])
+    model = GradientBoostingClassifier(n_estimators=150, learning_rate=0.1, max_depth=3, random_state=42)
+    model.fit(features[train_idx], target[train_idx])
+    predictions = model.predict(features[test_idx])
+    print(f"[train] Held-out participant accuracy: {accuracy_score(target[test_idx], predictions):.3f}")
+    print(classification_report(target[test_idx], predictions, labels=[0, 1],
+                                target_names=["bad_rep", "good_rep"], zero_division=0))
+    model._training_metadata = {
+        "label_source": "expert", "feature_schema": FEATURE_SCHEMA,
+        "feature_columns": FEATURE_COLS, "group_column": "participant_id",
+        "train_participants": len(set(groups[train_idx])),
+        "test_participants": len(set(groups[test_idx])),
+        "train_rows": len(train_idx), "test_rows": len(test_idx),
+    }
     return model
 
 
-def save_model(model: GradientBoostingClassifier, path: str) -> None:
+def save_model(model, path: str) -> None:
+    import skops.io as sio
     sio.dump(model, path)
     print(f"[train] Model saved -> {path}")
 
 
 def main() -> None:
-    X, y = load_data(DATASET_CSV_PATH)
-    model = train(X, y)
-    save_model(model, MODEL_SKOPS_PATH)
-    print("\n[train] Done.  Run `python main.py` to use the model.")
+    try:
+        features, labels, groups = load_data(DATASET_CSV_PATH)
+        save_model(train(features, labels, groups), MODEL_SKOPS_PATH)
+    except ValueError as exc:
+        raise SystemExit(f"[train] {exc}") from exc
 
 
 if __name__ == "__main__":
